@@ -89,6 +89,10 @@ WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mobhook-security.XXXXXX")" || {
     exit 1
 }
 WORK_DIR="$(cd "$WORK_DIR" && pwd -P)"
+# TMPDIR for mobsfscan/semgrep: inside the work dir, so whatever they leave
+# behind (e.g. semgrep-mcp/) is removed with it
+PY_TMP="$WORK_DIR/tmp"
+mkdir -p "$PY_TMP"
 
 # =============================================================================
 # REPORT SETUP (stale reports from an earlier run never survive)
@@ -424,6 +428,9 @@ export_tree() {
         mkdir -p "$extra/$(parent_dir "$path")"
         git cat-file blob "$sha" > "$extra/$path" || return 1
         EXPORT_EXTRA_DIRS+=("$extra")
+        # ...and out of the main export, whose copy has an arbitrary one of
+        # the colliding names and contents: each path is scanned exactly once
+        rm -f "$dest/$path"
     done < "$idx"
 }
 
@@ -506,9 +513,15 @@ if $GITLEAKS_AVAILABLE; then
             mkdir -p "$odir"
             git cat-file blob "$osha" > "$odir/pushed-blob-$osha" || GITLEAKS_SCAN_ERROR=true
         fi
+        first_run=$((GL_RUN + 1))
         run_gitleaks "$odir" dir .
         for extra in ${EXPORT_EXTRA_DIRS[@]+"${EXPORT_EXTRA_DIRS[@]}"}; do
             run_gitleaks "$extra" dir .
+        done
+        # findings in a pushed tree/blob have no commit: name the object
+        for r in $(seq "$first_run" "$GL_RUN"); do
+            jq --arg o "$otype $osha" 'map(. + {PushedObject: $o})' "$WORK_DIR/gitleaks-$r.json" \
+                > "$WORK_DIR/gitleaks-obj.tmp" && mv "$WORK_DIR/gitleaks-obj.tmp" "$WORK_DIR/gitleaks-$r.json"
         done
     done
 
@@ -530,7 +543,7 @@ if $GITLEAKS_AVAILABLE; then
         GITLEAKS_STATUS="❌ Fail"
         TOTAL_FAILURES=$((TOTAL_FAILURES + 1))
         echo -e "${RED}❌ Gitleaks: $GITLEAKS_ISSUES secret(s) detected in what is being pushed!${NC}"
-        jq -r '.[] | "   - \(.RuleID | @json) in \(.File | @json):\(.StartLine) (commit \((.Commit // "")[0:12]))"' "$GITLEAKS_JSON" | head -20
+        jq -r '.[] | "   - \(.RuleID | @json) in \(.File | @json):\(.StartLine) (\(.PushedObject // ("commit " + (.Commit // "")[0:12])))"' "$GITLEAKS_JSON" | head -20
         echo -e "${YELLOW}   Rewrite the commits to drop the secret (deleting it in a new commit is not enough) and rotate it.${NC}"
     else
         echo -e "${GREEN}✅ Gitleaks: No secrets found${NC}"
@@ -592,7 +605,15 @@ collect_signing_names() {  # NUL-separated paths on stdin
 PERL_KEYSTORES='
 use strict; use warnings; use MIME::Base64 qw(decode_base64);
 binmode STDIN; binmode STDOUT;
-sub p12 { my $b = shift; length($b) >= 7 && substr($b, 0, 2) eq "\x30\x82" && substr($b, 4, 3) eq "\x02\x01\x03" }
+# PKCS#12: DER SEQUENCE (30) with a long-form length of 1-4 bytes (81..84),
+# then INTEGER version 3 (02 01 03). Exact patterns only.
+sub p12 {
+    my $b = shift;
+    return 0 if length($b) < 3 || substr($b, 0, 1) ne "\x30";
+    my $n = ord(substr($b, 1, 1)) - 0x80;
+    return 0 if $n < 1 || $n > 4;
+    return length($b) >= 2 + $n + 3 && substr($b, 2 + $n, 3) eq "\x02\x01\x03";
+}
 sub kind {
     my $b = shift;
     return "Java KeyStore" if substr($b, 0, 4) eq "\xFE\xED\xFE\xED";
@@ -601,7 +622,7 @@ sub kind {
     (my $t = $b) =~ s/^\s+//;
     return "base64 Java KeyStore" if $t =~ m{^/u3\+7};
     return "base64 JCEKS keystore" if $t =~ m{^zs7O};
-    return "base64 PKCS#12 keystore" if $t =~ m{^(MII[A-Za-z0-9+/]{9})} && p12(decode_base64($1));
+    return "base64 PKCS#12 keystore" if $t =~ m{^(MI[A-Za-z0-9+/]{10})} && p12(decode_base64($1));
     return "";
 }
 my $n = 0;
@@ -633,9 +654,22 @@ check_keystore_content() {
     local cands="$1" sha kind path
     cut -d' ' -f1 "$cands" \
         | git cat-file --batch-check='%(objectname) %(objecttype) %(objectsize)' \
-        | awk '$2 == "blob" && $3 >= 4 && $3 <= 1048576 { print $1 }' | sort -u > "$WORK_DIR/blobs.txt" \
+        | awk '$2 == "blob" && $3 >= 4' | sort -u > "$WORK_DIR/blob-sizes.txt" \
         || return 1
-    git cat-file --batch < "$WORK_DIR/blobs.txt" | perl -e "$PERL_KEYSTORES" > "$WORK_DIR/keystores.txt" \
+    awk '$3 <= 1048576 { print $1 }' "$WORK_DIR/blob-sizes.txt" > "$WORK_DIR/blobs.txt"
+    # Blobs over 1 MiB: only their first 64 bytes are read (git stops
+    # inflating when head closes the pipe), framed like --batch output
+    : > "$WORK_DIR/big.batch"
+    while read -r sha _ _; do
+        { git cat-file blob "$sha" 2>/dev/null || true; } | head -c 64 > "$WORK_DIR/big.head"
+        {
+            printf '%s blob %s\n' "$sha" "$(wc -c < "$WORK_DIR/big.head" | tr -d ' ')"
+            cat "$WORK_DIR/big.head"
+            printf '\n'
+        } >> "$WORK_DIR/big.batch"
+    done < <(awk '$3 > 1048576' "$WORK_DIR/blob-sizes.txt")
+    { git cat-file --batch < "$WORK_DIR/blobs.txt" && cat "$WORK_DIR/big.batch"; } \
+        | perl -e "$PERL_KEYSTORES" > "$WORK_DIR/keystores.txt" \
         || return 1
     while IFS=$'\t' read -r sha kind; do
         if [ "$sha" = "#checked" ]; then
@@ -732,7 +766,7 @@ if $MOBSFSCAN_AVAILABLE; then
             MS_PREFIXES+=("$extra/" "${extra#"$WORK_DIR"/}/")
         done
         rc=0
-        ( cd "$WORK_DIR" && mobsfscan "${MS_TARGETS[@]}" "${MOBSFSCAN_OPTS[@]}" ) \
+        ( cd "$WORK_DIR" && TMPDIR="$PY_TMP" mobsfscan "${MS_TARGETS[@]}" "${MOBSFSCAN_OPTS[@]}" ) \
             > "$WORK_DIR/ms-raw-$m.json" 2> "$WORK_DIR/ms-err-$m.txt" || rc=$?
         [ "$rc" -ne 0 ] && MOBSFSCAN_EXIT_CODE=$rc
         # Bounded, sanitized stderr tail
@@ -837,7 +871,7 @@ elif [ "$GITLEAKS_ISSUES" -gt 0 ]; then
         printf '**Status:** %s\n**Issues Found:** %s\n\n### Findings\n\n' "$GITLEAKS_STATUS" "$GITLEAKS_ISSUES"
         echo "| # | Rule | Commit | File | Line | Match (masked) |"
         echo "|---|------|--------|------|------|----------------|"
-        jq -r "$JQ_MD"'to_entries | .[] | "| \(.key + 1) | \(.value.RuleID | md) | \((.value.Commit // "")[0:12] | md) | \(.value.File | md) | \(.value.StartLine | md) | [REDACTED] |"' "$GITLEAKS_JSON" | head -50
+        jq -r "$JQ_MD"'to_entries | .[] | "| \(.key + 1) | \(.value.RuleID | md) | \(.value.PushedObject // (.value.Commit // "")[0:12] | md) | \(.value.File | md) | \(.value.StartLine | md) | [REDACTED] |"' "$GITLEAKS_JSON" | head -50
         if [ "$GITLEAKS_ISSUES" -gt 50 ]; then
             printf '\n*... and %s more findings. See the JSON report.*\n' "$((GITLEAKS_ISSUES - 50))"
         fi
