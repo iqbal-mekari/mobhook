@@ -1,6 +1,5 @@
 #![allow(dead_code)]
 
-use std::env;
 use std::process;
 
 mod cli;
@@ -9,11 +8,9 @@ mod core;
 mod presets;
 
 fn main() {
-    // Global kill switch
-    if env::var("MOBHOOK").as_deref() == Ok("0") {
-        return;
-    }
-
+    // MOBHOOK=0 only skips the hooks themselves (handled by the dispatchers,
+    // `mobhook hook-run` and the generated scripts); the CLI always runs so
+    // that `init`, `doctor` and friends never silently do nothing.
     if let Err(e) = cli::run() {
         eprintln!("Error: {e:#}");
         process::exit(1);

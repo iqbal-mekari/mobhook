@@ -1,0 +1,21 @@
+# cargo-audit configuration (read automatically by `cargo audit`).
+#
+# Every ignored advisory needs: why it is accepted, why no fix exists, and the
+# exit plan. Vulnerability advisories are never ignored here; only
+# informational warnings for which no patched release exists.
+
+[advisories]
+ignore = [
+  # RUSTSEC-2024-0449: unsafe-libyaml is unmaintained (informational, not a
+  # vulnerability). Pulled in only through serde_yaml 0.9.34+deprecated, which
+  # parses the repository-local mobhook.yaml (src/core/config.rs). No fixed
+  # upgrade exists for either crate. Exit plan: replace serde_yaml (candidates
+  # evaluated in the 0.5.0 supply-chain review: serde-saphyr, pure Rust; or
+  # serde_norway as a drop-in), then delete this entry. Any new vulnerability
+  # advisory against these crates has its own ID and still fails the audit.
+  "RUSTSEC-2024-0449",
+]
+informational_warnings = ["unmaintained", "unsound", "notice"]
+
+[yanked]
+enabled = true

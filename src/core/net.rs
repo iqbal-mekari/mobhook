@@ -19,11 +19,20 @@ const CREDENTIALS_HINT: &str = "Remove them from mobhook.yaml: use a git credent
 
 /// Accept only authenticated transports: https://, ssh:// and scp-like
 /// `user@host:path`. Plain http://, git://, file:// and local paths are rejected,
-/// as is any URL that embeds credentials.
+/// as is any URL that embeds credentials: a password, an https user name, a
+/// token-shaped SSH user name, or a query string / fragment (where tokens such
+/// as `?access_token=` usually hide).
 pub fn validate_remote_url(url: &str) -> Result<RemoteScheme> {
     let shown = redact_url(url);
 
     if !url.contains("://") && is_scp_like(url) {
+        let (user, rest) = url.split_once('@').unwrap_or(("", url));
+        if rest.contains('?') || rest.contains('#') {
+            anyhow::bail!(
+                "Remote URL '{shown}' has a query string or fragment; these are not allowed (credentials often hide there). {CREDENTIALS_HINT}"
+            );
+        }
+        check_ssh_user(user, &shown)?;
         return Ok(RemoteScheme::Ssh);
     }
 
@@ -51,14 +60,79 @@ pub fn validate_remote_url(url: &str) -> Result<RemoteScheme> {
         anyhow::bail!("Remote URL '{shown}' embeds credentials. {CREDENTIALS_HINT}");
     }
 
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        anyhow::bail!(
+            "Remote URL '{shown}' has a query string or fragment; these are not allowed (credentials often hide there). {CREDENTIALS_HINT}"
+        );
+    }
+
     if scheme == "https" {
         Ok(RemoteScheme::Https)
     } else {
-        if parsed.username().starts_with('-') {
-            anyhow::bail!("Invalid remote URL '{shown}': invalid SSH user name");
+        if !parsed.username().is_empty() {
+            check_ssh_user(parsed.username(), &shown)?;
         }
         Ok(RemoteScheme::Ssh)
     }
+}
+
+/// Prefixes of well-known access tokens (GitHub, GitLab, Bitbucket, Slack).
+const TOKEN_PREFIXES: &[&str] = &[
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "ghu_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+    "gldt-",
+    "glptt-",
+    "glrt-",
+    "atbb",
+    "atctt",
+    "xoxb-",
+    "xoxp-",
+];
+
+/// SSH user names must look like a conventional account (`git`, `deploy`,
+/// `ci-bot`): lowercase, at most 32 characters, no known token prefix and not a
+/// long high-entropy string. Anything else is treated as an embedded credential.
+fn check_ssh_user(user: &str, shown: &str) -> Result<()> {
+    static USER: OnceLock<Regex> = OnceLock::new();
+    let conventional = USER
+        .get_or_init(|| Regex::new(r"^[a-z_][a-z0-9_-]{0,31}$").unwrap())
+        .is_match(user);
+    let lower = user.to_ascii_lowercase();
+    let token_prefix = TOKEN_PREFIXES.iter().any(|p| lower.starts_with(p));
+    if user.starts_with('-') {
+        anyhow::bail!("Invalid remote URL '{shown}': invalid SSH user name");
+    }
+    if !conventional || token_prefix || looks_high_entropy(user) {
+        anyhow::bail!(
+            "Remote URL '{shown}' has an SSH user name that looks like a credential; use a plain account name such as 'git'. {CREDENTIALS_HINT}"
+        );
+    }
+    Ok(())
+}
+
+/// Long strings with many distinct characters are more likely tokens than names.
+fn looks_high_entropy(s: &str) -> bool {
+    if s.len() < 16 {
+        return false;
+    }
+    let mut counts = std::collections::HashMap::new();
+    for c in s.chars() {
+        *counts.entry(c).or_insert(0usize) += 1;
+    }
+    let len = s.chars().count() as f64;
+    let entropy: f64 = counts
+        .values()
+        .map(|&n| {
+            let p = n as f64 / len;
+            -p * p.log2()
+        })
+        .sum();
+    entropy >= 3.5
 }
 
 /// scp-like SSH syntax, e.g. `git@github.com:org/rules.git`. The user part is
@@ -70,6 +144,27 @@ fn is_scp_like(url: &str) -> bool {
             Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._\-]*@[A-Za-z0-9][A-Za-z0-9.\-]*:[^\s]+$").unwrap()
         })
         .is_match(url)
+}
+
+/// Archive formats accepted for `remote.url`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveKind {
+    TarGz,
+}
+
+/// Classify an archive remote by its path suffix. `.zip` is refused: there is
+/// no zip extractor, and routing it to the tar.gz reader only fails later.
+pub fn archive_kind(url: &str) -> Result<Option<ArchiveKind>> {
+    let lower = url.to_ascii_lowercase();
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        Ok(Some(ArchiveKind::TarGz))
+    } else if lower.ends_with(".zip") {
+        anyhow::bail!(
+            "'.zip' archive remotes are not supported: publish the rules as .tar.gz (with remote.sha256) or use a git URL"
+        )
+    } else {
+        Ok(None)
+    }
 }
 
 /// Make a URL safe to print: user info and query strings are masked.
@@ -85,11 +180,24 @@ pub fn redact_url(url: &str) -> String {
             if parsed.query().is_some() {
                 parsed.set_query(Some("****"));
             }
+            if parsed.fragment().is_some() {
+                parsed.set_fragment(Some("****"));
+            }
             return parsed.to_string();
         }
     }
 
-    // Unparseable or scp-like: mask anything before '@' in the authority part.
+    // Unparseable or scp-like: mask query/fragment, then anything before '@'
+    // in the authority part.
+    let mut cut = url.to_string();
+    for sep in ['?', '#'] {
+        if let Some(i) = cut.find(sep) {
+            cut.truncate(i);
+            cut.push(sep);
+            cut.push_str("****");
+        }
+    }
+    let url = cut.as_str();
     let start = url.find("://").map(|i| i + 3).unwrap_or(0);
     let end = url[start..]
         .find('/')
@@ -241,6 +349,26 @@ mod tests {
             "****@github.com:org/r.git"
         );
         assert_eq!(redact_url("not a url"), "not a url");
+    }
+
+    #[test]
+    fn b9_redacts_fragments() {
+        let secret = "0".repeat(24);
+        for url in [
+            format!("https://example.com/r.git#{secret}"),
+            format!("https://example.com/r.git?a=1#{secret}"),
+            format!("git@example.com:org/r.git#{secret}"),
+            format!("git@example.com:org/r.git?t={secret}"),
+        ] {
+            let shown = redact_url(&url);
+            assert!(!shown.contains(&secret), "{shown}");
+            assert!(shown.contains("****"), "{shown}");
+        }
+        let err = format!(
+            "{:#}",
+            validate_remote_url(&format!("https://example.com/r.git#{secret}")).unwrap_err()
+        );
+        assert!(!err.contains(&secret), "{err}");
     }
 
     #[test]

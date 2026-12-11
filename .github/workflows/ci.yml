@@ -19,35 +19,88 @@ jobs:
   test:
     # The weekly schedule exists only for the advisory audit below.
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, 2026-10-16
+      # Toolchain must match rust-toolchain.toml (checked by tests/shell/release).
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10 (no tagged releases)
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --check
-      - run: cargo clippy --locked -- -D warnings
+      - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --release --locked
 
   # Supply-chain advisory check (RustSec). Own job, read-only token, no secrets.
   # `cargo audit` exits non-zero only for vulnerabilities; unmaintained and
-  # yanked crates are printed as warnings and do not fail the build.
+  # yanked crates are printed as warnings and do not fail the build. Accepted
+  # warnings are documented in .cargo/audit.toml.
   audit:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
+    outputs:
+      # "RUSTSEC-YYYY-NNNN crate" lines, consumed by audit-alert on failure.
+      findings: ${{ steps.findings.outputs.findings }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, 2026-10-16
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10 (no tagged releases)
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo install cargo-audit --locked --version 0.22.2
+      - run: cargo install cargo-audit --locked --version 0.23.0
       - run: cargo audit
+      - name: Summarise findings
+        id: findings
+        if: failure()
+        run: |
+          # Advisory IDs and crate names only; anything else is dropped.
+          cargo audit --json > "$RUNNER_TEMP/audit.json" || true
+          jq -r '.vulnerabilities.list[]? | "\(.advisory.id) \(.package.name)"' "$RUNNER_TEMP/audit.json" \
+            | grep -E '^RUSTSEC-[0-9]{4}-[0-9]{4} [A-Za-z0-9_-]+$' | sort -u > "$RUNNER_TEMP/findings.txt" || true
+          {
+            printf 'findings<<MOBHOOK_AUDIT_EOF\n'
+            cat "$RUNNER_TEMP/findings.txt"
+            printf 'MOBHOOK_AUDIT_EOF\n'
+          } >> "$GITHUB_OUTPUT"
+
+  # A failed scheduled audit otherwise only shows up as a red run nobody is
+  # watching. Open (or comment on) one tracking issue instead. The repository
+  # is public; the issue lists only public RustSec advisory IDs and crate names.
+  audit-alert:
+    needs: audit
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FINDINGS: ${{ needs.audit.outputs.findings }}
+        run: |
+          title="cargo-audit: scheduled advisory check failing"
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          body_file="$RUNNER_TEMP/body.md"
+          {
+            printf 'The weekly cargo-audit run failed: %s\n\n' "$run_url"
+            if [ -n "$FINDINGS" ]; then
+              printf 'Advisories (ID, crate):\n\n'
+              printf '%s\n' "$FINDINGS" | grep -E '^RUSTSEC-[0-9]{4}-[0-9]{4} [A-Za-z0-9_-]+$' | sed 's/^/- /'
+            else
+              printf 'No advisory list was captured; see the run log.\n'
+            fi
+          } > "$body_file"
+          existing="$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number,title \
+            --jq "map(select(.title == \"$title\")) | .[0].number // empty")"
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" -R "$GITHUB_REPOSITORY" --body-file "$body_file"
+          else
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body-file "$body_file"
+          fi

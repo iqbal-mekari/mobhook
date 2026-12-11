@@ -2,9 +2,7 @@ use anyhow::Result;
 use std::process;
 
 use crate::core::config::MobhookConfig;
-use crate::core::hook_manager::HookManager;
 use crate::core::logger::Logger;
-use crate::presets;
 
 pub fn run(verbose: bool) -> Result<()> {
     let logger = Logger::new(verbose);
@@ -20,17 +18,8 @@ pub fn run(verbose: bool) -> Result<()> {
 
     let config = MobhookConfig::load(&config_path)?;
 
-    // Regeneration only uses bundled presets; remote rules are consumed by
-    // `mobhook fetch`, which syncs on demand.
-    if config.remote.is_some() {
-        logger.info("Remote rules are synced when you run \"mobhook fetch <preset>\".");
-        logger.line();
-    }
-
     logger.info("Regenerating .mobhook/ from mobhook.yaml...");
-    let mgr = HookManager::with_logger(&project_root, &logger);
-    let builtin = presets::builtin_presets();
-    mgr.run(&config, &builtin)?;
+    super::regenerate(&project_root, &config, &logger, false)?;
 
     logger.line();
     logger.success("Update complete!");

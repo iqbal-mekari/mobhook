@@ -4,7 +4,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::process;
 
 use crate::core::logger::Logger;
-use crate::core::validate::is_valid_hook_name;
+use crate::core::trust::{self, GitDirs, RecordInputs};
+use crate::core::validate::{is_supported_hook_type, is_valid_hook_name};
 
 pub fn run(name: &str) -> Result<()> {
     let logger = Logger::new(false);
@@ -15,17 +16,26 @@ pub fn run(name: &str) -> Result<()> {
         ));
         process::exit(64);
     }
+    if is_supported_hook_type(name) {
+        logger.error(&format!(
+            "Invalid hook name \"{name}\": it is a git hook type name. Choose another name."
+        ));
+        process::exit(64);
+    }
 
     let project_root = std::env::current_dir()?;
     let hooks_dir = project_root.join(".mobhook");
 
-    if !hooks_dir.exists() {
-        logger.error(".mobhook/ not found. Run \"mobhook init\" first.");
+    if !fs::symlink_metadata(&hooks_dir)
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+    {
+        logger.error(".mobhook/ not found (or not a directory). Run \"mobhook init\" first.");
         process::exit(1);
     }
 
     let hook_dir = hooks_dir.join(name);
-    if hook_dir.exists() {
+    if fs::symlink_metadata(&hook_dir).is_ok() {
         logger.error(&format!(
             "Hook \"{name}\" already exists at .mobhook/{name}/. Remove it first or choose a different name."
         ));
@@ -33,6 +43,12 @@ pub fn run(name: &str) -> Result<()> {
     }
 
     logger.header("mobhook create");
+    super::repair_quietly(&project_root, &logger);
+    // Trusted state before the change: the template is mobhook's own content.
+    let base = GitDirs::locate(&project_root).ok().and_then(|dirs| {
+        let tree = trust::scan(&project_root).ok()?;
+        (tree.untrusted.is_empty() && dirs.store().has_tree(&tree.entries)).then_some(tree.entries)
+    });
 
     fs::create_dir_all(&hook_dir)?;
     let script_path = hook_dir.join("script.sh");
@@ -43,6 +59,24 @@ pub fn run(name: &str) -> Result<()> {
     fs::set_permissions(&script_path, perms)?;
 
     logger.success(&format!("Created .mobhook/{name}/script.sh"));
+    // The template is mobhook's own content: trust it if trust is set up.
+    // Your later edits need "mobhook trust" before the hook will run them.
+    if base.is_some() {
+        match trust::record(
+            &project_root,
+            RecordInputs {
+                written: &[format!(".mobhook/{name}/script.sh")],
+                written_configs: &[],
+                removed: &[],
+                reads_config: false,
+                config_authored: false,
+                base,
+            },
+        ) {
+            Ok(r) => super::report_recorded(&logger, &project_root, &r),
+            Err(e) => logger.warn(&format!("Could not record the new hook as trusted: {e:#}")),
+        }
+    }
     logger.line();
     logger.info("Next steps:");
     logger.info(&format!(
@@ -58,6 +92,7 @@ pub fn run(name: &str) -> Result<()> {
     logger.info(&format!("           - {name}"));
     logger.info("");
     logger.info("  3. Run \"mobhook update\" to regenerate hooks");
+    logger.info("  4. After editing the script, run \"mobhook trust\" so hooks will run it");
 
     Ok(())
 }

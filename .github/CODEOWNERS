@@ -1,0 +1,12 @@
+# Changes to the supply chain, release pipeline, bundled presets and security
+# policy need review by the maintainer. Takes effect only when branch
+# protection requires code-owner review on main.
+/.github/        @iqbal-mekari
+/presets/        @iqbal-mekari
+/Cargo.toml      @iqbal-mekari
+/Cargo.lock      @iqbal-mekari
+/Cross.toml      @iqbal-mekari
+/rust-toolchain.toml @iqbal-mekari
+/.cargo/         @iqbal-mekari
+/SECURITY.md     @iqbal-mekari
+/.gitattributes  @iqbal-mekari

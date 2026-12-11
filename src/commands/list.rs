@@ -17,6 +17,7 @@ pub fn run() -> Result<()> {
     } else {
         None
     };
+    super::repair_quietly(&project_root, &logger);
 
     let bundled = presets::builtin_preset_names();
     let installed_in_config = config

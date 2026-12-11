@@ -4,5 +4,7 @@ pub mod logger;
 pub mod net;
 pub mod preset;
 pub mod remote_sync;
+pub mod review;
 pub mod tools;
+pub mod trust;
 pub mod validate;

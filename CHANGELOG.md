@@ -7,6 +7,141 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Security hardening release. Several defaults change; see **Upgrading** below.
+
+### Security
+- Hooks no longer run code from the branch you have checked out. Dispatchers in `.git/hooks`
+  (`core.hooksPath` is left unset, so moving the checkout no longer silently disables hooks)
+  run `.mobhook/` only when its content matches a state you trusted; new `mobhook trust`
+  command, which shows the full content diff (immune to `.gitattributes` tricks) before
+  trusting. Every trusted state stays trusted per repository, so switching between reviewed
+  branches needs no new trust; a branch without the hook file runs nothing.
+- Untrusted `.mobhook/` fails closed for hooks that gate an action (`pre-commit`, `pre-push`,
+  ...); `post-*`, `reference-transaction`, `pre-auto-gc` and `fsmonitor-watchman` only warn
+  and run nothing, so git can no longer be wedged.
+- `mobhook.yaml` is part of what you trust: `update`/`init`/`fetch` no longer auto-trust hooks
+  generated from an untrusted config (a branch switching a step to `mode: warning` needs
+  `mobhook trust`). A first `init` in a repo with custom hook files asks for `mobhook trust`
+  instead of trusting them silently.
+- Dispatchers call mobhook by an absolute, upgrade-stable path with absolute fallbacks; a
+  relative `PATH` entry or a `mobhook` inside any work tree or the git dir of the repository
+  (symlinks resolved) can no longer substitute a branch-supplied binary, and a pre-0.5.0
+  mobhook found as a fallback is reported, not run.
+- Deleting `.mobhook/<hook>` from an otherwise untrusted state no longer opens the gate;
+  advisory hooks (`post-*`, `reference-transaction`, ...) never fail git on mobhook errors.
+  Running git from inside `.git/` no longer skips the hooks (only bare repositories have none);
+  a branch without `.mobhook/` prints one notice for gating hooks.
+- `update` no longer auto-trusts deleted files, exec-bit changes, or a default preset config
+  recreated over a customised trusted one. Review output escapes invisible Unicode (bidi)
+  characters. `mobhook trust` refuses to run inside a hook (`MOBHOOK_IN_HOOK`). Private run
+  copies are 0700 and stale ones are pruned.
+- Hook steps run from a private, verified copy of `.mobhook/`, so a branch switch during a
+  long hook cannot swap in unverified steps. Files over 8 MiB are refused.
+- Preset config files (`gitleaks.toml`, `.mobsf`) that are an unmodified older bundled version
+  are replaced on `update`/`init`/`fetch`, so 0.4.x projects stop running the vulnerable
+  gitleaks config; a customised one is kept and reported by `doctor` until reviewed (new
+  `mobhook diff-preset`; acknowledge with a first line `# mobhook: reviewed-against
+  <version>`).
+- Built-in preset scripts are restored on `update`, `init` and `fetch`, so a tampered or stale
+  preset script no longer survives regeneration. Preset config files stay project-owned.
+- `security` preset: custom gitleaks rules no longer replace gitleaks' built-in rules of the
+  same id (generic API keys, passwords, tokens and private keys were undetected); rule ids are
+  now `mobhook-*` and rules duplicated by the built-ins were removed.
+- `security` preset: `--redact` now masks whole secrets. Capturing groups in three rules left
+  the rest of the token in `gitleaks-report.json`.
+- `security` preset: the allowlist is matched on repo-relative paths. A parent directory named
+  e.g. `build/` or `test/` disabled the whole scan; `.gitleaksignore` fingerprints now match.
+  Over-broad entries (Markdown, tests, lockfiles, SVG, keystores, unanchored build paths) were
+  removed.
+- `security` preset: scans the pushed commits (local) and the branch range plus tracked tree
+  (CI) instead of the working tree; secrets added and later deleted are caught. Commits that
+  add signing material are blocked, by name (`.jks`, `.keystore`, `.bks`, `.jceks`, `.p12`,
+  `.pfx`, `.p8`, `.mobileprovision`, also with a `.b64`/`.base64`/`.txt`/`.zip`/`.gz`/`.bak`/
+  `.old`/`.orig` suffix) or by content (Java KeyStore, JCEKS and PKCS#12 headers, raw or
+  base64), whatever the file is called.
+- `ci-security-scan.sh`: Python runs isolated (`-I`, outside the scanned repo), so a committed
+  `pip/` or `sitecustomize.py` can no longer run code during the scanner install; gitleaks runs
+  from a private copy re-verified before each run; paths that collide on case-insensitive file
+  systems are each scanned; semgrep's version check and metrics are off.
+- `security` preset: shallow CI clones are deepened (or the scan fails); secrets added inside
+  octopus merges, and tags pointing at trees or blobs, are scanned; tree exports ignore
+  `.gitattributes` (`working-tree-encoding`, `export-ignore`); committed `build/`, `.dart_tool/`
+  and `.hook-reports/` content is no longer allowlisted.
+- `ci-security-scan.sh` fails on secrets and signing material by default (it exited 0 unless
+  `FAIL_ON_FINDINGS=1`), and on any scanner crash or unreadable report.
+- The local hook fails when a scanner is missing instead of skipping the scan.
+- Scanners in CI are pinned and verified: gitleaks 8.30.1 (archive and binary SHA-256, checked
+  on every run), mobsfscan 1.2.0 and semgrep 1.172.0 installed into a private venv from a fully
+  hashed lock (`pip --require-hashes`); no unpinned fallbacks, and pipx is no longer used.
+- Reports no longer contain secrets, absolute paths, commit author names/emails, commit
+  messages or raw source snippets; file names are escaped in logs.
+- Remote rules: the cache is keyed by URL and ref and used only when it matches the pinned
+  commit; a sync failure is an error (`--allow-bundled-fallback` to opt out); archive remotes
+  require `remote.sha256`; `remote.ref` is validated; tokens in URL query strings or SSH user
+  names are rejected; libgit2 connect/IO timeouts are set.
+- Dependencies updated past RustSec advisories reported by `cargo audit`: RUSTSEC-2026-0544
+  (`libz-sys`), RUSTSEC-2026-0538 (`quinn-udp`), RUSTSEC-2026-0649, -0650, -0659
+  (`serde_json`), RUSTSEC-2026-0592 (`url`), and RUSTSEC-2026-0486 (`rustix`).
+- Releases carry GitHub build-provenance attestations; `cross` and its images are pinned by
+  commit and digest; the Rust toolchain is pinned; the Homebrew job verifies checksums against
+  the ones the release job produced; release builds no longer use caches.
+
+### Fixed
+- `mobhook update` builds `.mobhook/` in a temporary directory and swaps it in, so a failed run
+  no longer leaves hooks deleted; it no longer deletes custom hooks missing from the config.
+- Every hook step receives git's full stdin (only the first step did).
+- A missing or non-executable step script (exit 126/127) blocks in every mode.
+- `core.hooksPath` write failures are errors; a different existing value is saved and restored
+  by `mobhook remove`, which only unsets the value mobhook set.
+- Symlinked step directories are refused; mobhook never changes file modes outside the repo.
+- `mobhook init <path>` checks for a git repo before writing anything.
+- Hook status output goes to stderr (it broke `fsmonitor-watchman`).
+- `flutter-test` preset runs with `set -euo pipefail`.
+- URL fragments (`#...`) are redacted in error messages.
+- A repository path containing a newline no longer misplaces mobhook's state outside `.git`.
+
+### Changed
+- `security` preset (local hook): mobsfscan findings no longer block a push unless
+  `FAIL_ON_FINDINGS=1`, matching CI.
+- `scan-summary.json` `status` is now `pass`, `warn`, `fail` or `error` and always matches the
+  exit code (non-blocking findings were reported as `fail`).
+- `mobhook init` writes `mode: blocking` (was `warning`), matching the documented default.
+- `MOBHOOK=0` only skips hooks (with one stderr line); it no longer disables the CLI.
+- `mobhook doctor` exits 1 when it finds an issue, and checks that `gitleaks`, `mobsfscan`,
+  `semgrep`, `jq` and `perl` (security preset) and `flutter` (flutter-test) are on `PATH` or in the
+  directories the security hook appends (`/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`,
+  or `MOBHOOK_EXTRA_TOOL_DIRS`), showing where each was found.
+- Every command except `doctor` repairs a stale hook setup (outdated dispatchers, legacy
+  `core.hooksPath`). With an untrusted `mobhook.yaml`, `init`/`update` add missing dispatchers
+  (refusing until trusted, so a fresh clone's first push is gated) but never remove one or
+  displace your own hooks; `doctor` then points at `mobhook trust`.
+- Existing `.git/hooks` files and a previous `core.hooksPath` are backed up and restored by
+  `mobhook remove` (kept as `<hook>.mobhook-backup` if another tool rewrote the hook since).
+- Jenkins-specific behaviour and wording removed from the CI scan script.
+- Dependencies updated to their latest compatible versions (`colored` 3, `clap` 4.6.10,
+  `serde_json` 1.0.157, `flate2` 1.1.11, `bytes` 1.12.2, among others); unused `thiserror`
+  removed. CI and release actions updated and pinned by commit; weekly audit failures open an
+  issue.
+- `SECURITY.md`: response timeline, coordinated disclosure, release verification.
+
+### Removed
+- Dead scanner auto-install code and the "auto-installed on first use" messages.
+
+### Upgrading
+- Run `mobhook update` once per clone to migrate from `core.hooksPath=.mobhook`, then commit
+  the regenerated `.mobhook/`. Teammates run `mobhook trust` after pulling it.
+- Customised `gitleaks.toml`/`.mobsf`: review with `mobhook diff-preset security`, then add
+  the `# mobhook: reviewed-against <version>` first line (needed again after each upgrade).
+- CI: the scan now fails on secrets; set `SECRET_SCAN_BLOCKING=false` only as a temporary
+  opt-out. Runners need jq, curl, tar, perl, sha256sum or shasum, and Python 3.11–3.13 with venv
+  (Linux with glibc ≥ 2.34, or macOS arm64; Intel macOS is not supported); pipx is no longer
+  needed.
+- Committed build outputs or report directories are now scanned: remove them from git or add
+  reviewed `.gitleaksignore` entries.
+- Regenerate `.gitleaksignore` entries that contain absolute paths.
+- Config that used to be accepted and is now rejected: `.zip` remotes, query strings in
+  `remote.url`, unsafe `remote.ref` values, step names equal to a hook type.
+
 ## [0.4.2] - 2026-10-30
 
 ### Security

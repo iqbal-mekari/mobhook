@@ -1,42 +1,19 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::HashMap;
+use std::fs;
 use std::path::PathBuf;
 use std::process;
 
 use crate::core::config::MobhookConfig;
 use crate::core::logger::Logger;
-use crate::core::preset::install_preset_with_overrides;
+use crate::core::preset::install_preset_files;
 use crate::core::remote_sync::RemoteSync;
+use crate::core::trust::{self, GitDirs, RecordInputs};
 use crate::presets;
 
-pub fn run(preset_name: Option<String>) -> Result<()> {
+pub fn run(preset_name: Option<String>, allow_bundled_fallback: bool) -> Result<()> {
     let logger = Logger::new(false);
     let project_root = std::env::current_dir()?;
-
-    let config_path = project_root.join("mobhook.yaml");
-    let config = if config_path.exists() {
-        Some(MobhookConfig::load(&config_path)?)
-    } else {
-        None
-    };
-
-    let remote_files: HashMap<String, PathBuf> = if let Some(ref cfg) = config {
-        if let Some(ref remote) = cfg.remote {
-            let quiet_logger = Logger::quiet();
-            let sync = RemoteSync::new(&quiet_logger);
-            sync.sync_and_get_files(remote).unwrap_or_else(|e| {
-                logger.warn(&format!(
-                    "Remote sync failed, using bundled preset files: {e:#}"
-                ));
-                HashMap::new()
-            })
-        } else {
-            HashMap::new()
-        }
-    } else {
-        HashMap::new()
-    };
-
     let available_names = presets::builtin_preset_names();
 
     let name = match preset_name {
@@ -54,36 +31,99 @@ pub fn run(preset_name: Option<String>) -> Result<()> {
     let hooks_dir = project_root.join(".mobhook");
     logger.header("mobhook fetch");
 
-    if !hooks_dir.exists() {
-        logger.error(".mobhook/ not found. Run \"mobhook init\" first.");
+    if !fs::symlink_metadata(&hooks_dir)
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+    {
+        logger.error(".mobhook/ not found (or not a directory). Run \"mobhook init\" first.");
         process::exit(1);
     }
 
-    if !available_names.contains(&name.as_str()) {
+    let Some(preset) = presets::find_builtin_preset(&name) else {
         logger.error(&format!(
             "Unknown preset \"{name}\". Available presets: {}",
             available_names.join(", ")
         ));
         process::exit(64);
-    }
+    };
+
+    let config_path = project_root.join("mobhook.yaml");
+    let config = if config_path.exists() {
+        Some(MobhookConfig::load(&config_path)?)
+    } else {
+        None
+    };
+
+    // With a remote configured, a sync failure is an error: silently falling
+    // back to the bundled files would ignore the organisation's pinned rules.
+    let remote_files: Option<HashMap<String, PathBuf>> =
+        match config.as_ref().and_then(|c| c.remote.as_ref()) {
+            None => None,
+            Some(remote) => match RemoteSync::new(&logger).sync_and_get_files(remote) {
+                Ok(files) => Some(files),
+                Err(e) if allow_bundled_fallback => {
+                    logger.warn(&format!(
+                        "Remote sync failed, installing bundled preset files (--allow-bundled-fallback): {e:#}"
+                    ));
+                    None
+                }
+                Err(e) => {
+                    return Err(e).context(
+                        "Remote sync failed; nothing was installed. Fix the remote, or re-run with --allow-bundled-fallback to install the bundled preset files instead",
+                    )
+                }
+            },
+        };
+
+    super::repair_quietly(&project_root, &logger);
+    let base = GitDirs::locate(&project_root).ok().and_then(|dirs| {
+        let tree = trust::scan(&project_root).ok()?;
+        (tree.untrusted.is_empty() && dirs.store().has_tree(&tree.entries)).then_some(tree.entries)
+    });
 
     let dest_dir = hooks_dir.join(&name);
-    if dest_dir.exists() {
-        logger.warn(&format!(
-            "Preset \"{name}\" is already installed at .mobhook/{name}/"
+    let existed = dest_dir.exists();
+    let report = install_preset_files(preset.as_ref(), &dest_dir, remote_files.as_ref(), false)?;
+
+    if existed {
+        logger.success(&format!(
+            "Refreshed preset scripts in .mobhook/{name}/ (existing config files were kept)"
         ));
-        logger.info("Run \"mobhook update\" to regenerate hooks if needed.");
-        return Ok(());
+    } else {
+        logger.success(&format!("Installed preset \"{name}\" to .mobhook/{name}/"));
+    }
+    for f in &report.remote {
+        logger.info(&format!("  from remote rules: .mobhook/{name}/{f}"));
+    }
+    for f in &report.upgraded {
+        logger.success(&format!(
+            "Replaced outdated bundled .mobhook/{name}/{f} with the current default (it was never customised)"
+        ));
     }
 
-    if let Some(preset) = presets::find_builtin_preset(&name) {
-        install_preset_with_overrides(preset.as_ref(), &hooks_dir, &remote_files)?;
-    }
-
-    if !dest_dir.exists() {
-        logger.error(&format!("Failed to install preset \"{name}\"."));
-        process::exit(1);
-    }
+    // Bundled content is mobhook's own; remote-sourced files need review.
+    let written: Vec<String> = report
+        .bundled
+        .iter()
+        .map(|f| format!(".mobhook/{name}/{f}"))
+        .collect();
+    let written_configs: Vec<String> = written
+        .iter()
+        .filter(|p| !p.ends_with(".sh"))
+        .cloned()
+        .collect();
+    let recorded = trust::record(
+        &project_root,
+        RecordInputs {
+            written: &written,
+            written_configs: &written_configs,
+            removed: &[],
+            reads_config: config.is_some(),
+            config_authored: false,
+            base,
+        },
+    )?;
+    super::report_recorded(&logger, &project_root, &recorded);
 
     let already_in_config = config
         .as_ref()

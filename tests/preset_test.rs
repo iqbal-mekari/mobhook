@@ -151,3 +151,50 @@ fn test_install_with_overrides_rejects_traversal_names() {
     remote.insert("fixture/..".to_string(), file);
     assert!(install_preset_with_overrides(&FixturePreset, &hooks, &remote).is_err());
 }
+
+/// Every released bundled config must be recognised as "old bundled" (or be
+/// the current one), so `mobhook update` can upgrade never-customised copies.
+#[test]
+fn known_bundled_config_hashes_cover_released_tags() {
+    use mobhook::core::preset::{config_state, ConfigState};
+    let root = env!("CARGO_MANIFEST_DIR");
+    let tags = std::process::Command::new("git")
+        .args(["-C", root, "tag", "--list", "v*"])
+        .output();
+    let Ok(tags) = tags else { return };
+    let tags = String::from_utf8_lossy(&tags.stdout).to_string();
+    if tags.trim().is_empty() {
+        eprintln!("skipping: no release tags in this clone");
+        return;
+    }
+    let preset = presets::find_builtin_preset("security").unwrap();
+    let mut checked = 0;
+    for tag in tags.lines() {
+        for file in preset
+            .files()
+            .iter()
+            .filter(|f| !f.relative_path.ends_with(".sh"))
+        {
+            let out = std::process::Command::new("git")
+                .args([
+                    "-C",
+                    root,
+                    "show",
+                    &format!("{tag}:presets/security/{}", file.relative_path),
+                ])
+                .output()
+                .unwrap();
+            if !out.status.success() {
+                continue;
+            }
+            let state = config_state("security", &file.relative_path, file.content, &out.stdout);
+            assert!(
+                matches!(state, ConfigState::OldBundled | ConfigState::Current),
+                "{tag}:{} is not in KNOWN_BUNDLED_CONFIG_SHA256",
+                file.relative_path
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 0);
+}

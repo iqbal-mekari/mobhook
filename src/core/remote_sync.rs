@@ -6,13 +6,17 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 use std::time::{Duration, SystemTime};
 
 use super::config::RemoteConfig;
 use super::logger::Logger;
 use super::net::{self, RemoteScheme};
 use super::tools::mobhook_home_from;
+pub use super::validate::is_full_commit_sha;
 
+/// A mutable ref (branch/tag) cache is reused for this long before re-fetching.
+/// A pinned commit is immutable and is reused for as long as it verifies.
 const STALE_THRESHOLD: Duration = Duration::from_secs(300); // 5 minutes
 
 /// Remote rule archives are small text bundles; anything larger is refused.
@@ -23,6 +27,9 @@ const MAX_ARCHIVE_ENTRIES: usize = 10_000;
 const MAX_INDEX_DEPTH: usize = 16;
 /// libgit2 re-asks for credentials after a rejected attempt; stop eventually.
 const MAX_CREDENTIAL_ATTEMPTS: usize = 3;
+/// libgit2 transport timeouts (process-wide; see `init_transport_timeouts`).
+pub const GIT_CONNECT_TIMEOUT_MS: i32 = 30_000;
+pub const GIT_IO_TIMEOUT_MS: i32 = 120_000;
 
 pub struct RemoteSync<'a> {
     logger: &'a Logger,
@@ -52,40 +59,83 @@ impl<'a> RemoteSync<'a> {
         }
     }
 
-    fn cache_dir_for(&self, url: &str) -> Result<PathBuf> {
-        let hash: String = Sha256::digest(url.as_bytes())
+    /// One cache directory per (url, ref, sha256): switching `remote.ref` can
+    /// never reuse rules synced for another ref.
+    fn cache_key(remote: &RemoteConfig) -> String {
+        let material = format!(
+            "{}\n{}\n{}",
+            remote.url,
+            remote.ref_,
+            remote.sha256.as_deref().unwrap_or("")
+        );
+        let hash: String = Sha256::digest(material.as_bytes())
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        let short = &hash[..12];
-        Ok(self.cache_base()?.join(short))
+        hash[..16].to_string()
+    }
+
+    pub fn cache_dir_for(&self, remote: &RemoteConfig) -> Result<PathBuf> {
+        Ok(self.cache_base()?.join(Self::cache_key(remote)))
+    }
+
+    /// Fetch-time stamp, kept next to (not inside) the cache so it never
+    /// shows up as an untracked file in the cached checkout.
+    fn stamp_for(cache_dir: &Path) -> PathBuf {
+        let mut name = cache_dir.file_name().unwrap_or_default().to_os_string();
+        name.push(".fetched");
+        cache_dir.with_file_name(name)
     }
 
     /// Sync remote and return a map of relative paths to absolute file paths.
+    /// Uses the network when the cache is missing, stale or fails verification.
     pub fn sync_and_get_files(&self, remote: &RemoteConfig) -> Result<HashMap<String, PathBuf>> {
+        remote.validate()?;
         let scheme = net::validate_remote_url(&remote.url)?;
-        self.warn_if_mutable_ref(&remote.ref_);
-        let cache_dir = self.cache_dir_for(&remote.url)?;
+        init_transport_timeouts();
+        let cache_dir = self.cache_dir_for(remote)?;
 
-        if cache_dir.exists() {
-            if !self.is_stale(&cache_dir) {
-                self.logger
-                    .detail("Using cached remote rules (< 5 min old)");
-            } else {
-                self.pull(&cache_dir, &remote.ref_)?;
-            }
+        if remote.is_archive() {
+            self.sync_archive(remote, scheme, &cache_dir)?;
         } else {
-            self.clone_repo(&remote.url, scheme, &cache_dir, &remote.ref_)?;
+            self.warn_if_mutable_ref(&remote.ref_);
+            self.sync_git(remote, scheme, &cache_dir)?;
         }
 
-        self.touch_cache(&cache_dir);
         self.index_preset_files(&cache_dir)
     }
 
-    /// Force re-clone (used by `mobhook update`).
+    /// No network: the indexed files of an existing cache that still verifies
+    /// for `remote` (pinned commit checked out, no local modifications), or
+    /// None when there is no such cache.
+    pub fn cached_files(&self, remote: &RemoteConfig) -> Result<Option<HashMap<String, PathBuf>>> {
+        remote.validate()?;
+        let cache_dir = self.cache_dir_for(remote)?;
+        if !cache_dir.exists() {
+            return Ok(None);
+        }
+        let verified = if remote.is_archive() {
+            archive_marker_matches(&cache_dir, remote)
+        } else {
+            match self.verify_git_cache(&cache_dir, remote) {
+                Ok(()) => true,
+                Err(e) => {
+                    self.logger
+                        .detail(&format!("Ignoring remote rules cache: {e:#}"));
+                    false
+                }
+            }
+        };
+        if !verified {
+            return Ok(None);
+        }
+        self.index_preset_files(&cache_dir).map(Some)
+    }
+
+    /// Force re-clone.
     pub fn force_update(&self, remote: &RemoteConfig) -> Result<HashMap<String, PathBuf>> {
-        net::validate_remote_url(&remote.url)?;
-        let cache_dir = self.cache_dir_for(&remote.url)?;
+        remote.validate()?;
+        let cache_dir = self.cache_dir_for(remote)?;
         if cache_dir.exists() {
             fs::remove_dir_all(&cache_dir)?;
         }
@@ -102,10 +152,7 @@ impl<'a> RemoteSync<'a> {
     }
 
     fn is_stale(&self, cache_dir: &Path) -> bool {
-        let stamp = cache_dir.join(".mobhook_fetch_time");
-        if !stamp.exists() {
-            return true;
-        }
+        let stamp = Self::stamp_for(cache_dir);
         match fs::metadata(&stamp) {
             Ok(meta) => {
                 let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
@@ -119,27 +166,95 @@ impl<'a> RemoteSync<'a> {
     }
 
     fn touch_cache(&self, cache_dir: &Path) {
-        let stamp = cache_dir.join(".mobhook_fetch_time");
-        fs::write(&stamp, "").ok();
+        fs::write(Self::stamp_for(cache_dir), "").ok();
+    }
+
+    fn sync_git(
+        &self,
+        remote: &RemoteConfig,
+        scheme: RemoteScheme,
+        cache_dir: &Path,
+    ) -> Result<()> {
+        let pinned = is_full_commit_sha(&remote.ref_);
+        if cache_dir.exists() {
+            match self.verify_git_cache(cache_dir, remote) {
+                Ok(()) if pinned => {
+                    self.logger
+                        .detail("Using cached remote rules (pinned commit verified)");
+                    return Ok(());
+                }
+                Ok(()) if !self.is_stale(cache_dir) => {
+                    self.logger
+                        .detail("Using cached remote rules (< 5 min old)");
+                    return Ok(());
+                }
+                Ok(()) => {
+                    self.pull(cache_dir, &remote.ref_)?;
+                }
+                Err(e) => {
+                    self.logger.warn(&format!(
+                        "Discarding remote rules cache that failed verification: {e:#}"
+                    ));
+                    fs::remove_dir_all(cache_dir)
+                        .with_context(|| format!("Failed to remove {}", cache_dir.display()))?;
+                    self.clone_repo(&remote.url, scheme, cache_dir, &remote.ref_)?;
+                }
+            }
+        } else {
+            self.clone_repo(&remote.url, scheme, cache_dir, &remote.ref_)?;
+        }
+
+        self.verify_git_cache(cache_dir, remote)?;
+        self.touch_cache(cache_dir);
+        Ok(())
+    }
+
+    /// The cached checkout must be clean, and for a pinned ref its HEAD must be
+    /// exactly the pinned commit.
+    fn verify_git_cache(&self, cache_dir: &Path, remote: &RemoteConfig) -> Result<()> {
+        let repo =
+            git2::Repository::open(cache_dir).context("Failed to open cached remote repo")?;
+        let head = repo
+            .head()
+            .context("Cached remote repo has no HEAD")?
+            .peel_to_commit()
+            .context("Cached remote HEAD is not a commit")?
+            .id()
+            .to_string();
+        if is_full_commit_sha(&remote.ref_) && !head.eq_ignore_ascii_case(&remote.ref_) {
+            anyhow::bail!(
+                "cached remote rules are at {head}, not the pinned commit {}",
+                remote.ref_
+            );
+        }
+        let mut opts = git2::StatusOptions::new();
+        opts.include_untracked(true)
+            .recurse_untracked_dirs(true)
+            .include_ignored(false);
+        let statuses = repo
+            .statuses(Some(&mut opts))
+            .context("Failed to check cached remote repo status")?;
+        if !statuses.is_empty() {
+            anyhow::bail!("cached remote rules were modified locally");
+        }
+        Ok(())
     }
 
     fn clone_repo(&self, url: &str, scheme: RemoteScheme, dest: &Path, ref_: &str) -> Result<()> {
         let shown = net::redact_url(url);
         self.logger
             .info(&format!("Cloning remote rules from {shown}..."));
-        fs::create_dir_all(dest)?;
 
-        // Try HTTP tarball for archive URLs
-        let result = if url.ends_with(".tar.gz") || url.ends_with(".tgz") || url.ends_with(".zip") {
-            if scheme == RemoteScheme::Https {
-                self.download_tarball(url, dest)
-            } else {
-                Err(anyhow::anyhow!(
-                    "Archive remotes must use https:// ({shown})"
-                ))
-            }
+        let result = if net::archive_kind(url)?.is_some() {
+            Err(anyhow::anyhow!(
+                "Archive remotes are downloaded, not cloned ({shown})"
+            ))
+        } else if scheme != RemoteScheme::Https && scheme != RemoteScheme::Ssh {
+            Err(anyhow::anyhow!("Unsupported remote ({shown})"))
         } else {
-            self.clone_git(url, dest, ref_)
+            fs::create_dir_all(dest)
+                .map_err(anyhow::Error::from)
+                .and_then(|_| self.clone_git(url, dest, ref_))
         };
 
         // Never leave a half-populated cache that a later run would trust.
@@ -205,6 +320,7 @@ impl<'a> RemoteSync<'a> {
             return Ok(());
         }
 
+        // `ref_` passed validate_remote_ref: a plain name, never a refspec.
         remote
             .fetch(&[ref_], Some(&mut fetch_options()), None)
             .context("Failed to fetch from remote")?;
@@ -222,20 +338,58 @@ impl<'a> RemoteSync<'a> {
         Ok(())
     }
 
-    fn download_tarball(&self, url: &str, dest: &Path) -> Result<()> {
-        let shown = net::redact_url(url);
+    /// Archives are re-downloaded on every sync (never `git pull`ed) and
+    /// unpacked only after the bytes match `remote.sha256`.
+    fn sync_archive(&self, remote: &RemoteConfig, scheme: RemoteScheme, dest: &Path) -> Result<()> {
+        let shown = net::redact_url(&remote.url);
+        if scheme != RemoteScheme::Https {
+            anyhow::bail!("Archive remotes must use https:// ({shown})");
+        }
+        let expected = remote
+            .sha256
+            .as_deref()
+            .context("remote.sha256 is required for archive remotes")?;
         self.logger
             .info(&format!("Downloading remote rules from {shown}..."));
+        let bytes = net::download_capped(&remote.url, MAX_ARCHIVE_BYTES)?;
+        self.install_archive(&bytes, expected, dest)
+            .with_context(|| format!("Refusing remote rules from {shown}"))?;
+        self.logger.success("Downloaded remote rules");
+        Ok(())
+    }
 
-        let bytes = net::download_capped(url, MAX_ARCHIVE_BYTES)?;
-        let skipped = extract_tar_gz(&bytes[..], dest, MAX_EXTRACTED_BYTES, MAX_ARCHIVE_ENTRIES)
-            .with_context(|| format!("Failed to unpack {shown}"))?;
+    /// Verify `bytes` against `expected_sha256`, unpack into a fresh staging
+    /// dir next to `dest`, then swap it into place.
+    fn install_archive(&self, bytes: &[u8], expected_sha256: &str, dest: &Path) -> Result<()> {
+        verify_sha256(bytes, expected_sha256)?;
+        let parent = dest.parent().context("Cache directory has no parent")?;
+        fs::create_dir_all(parent)?;
+        let staging = tempfile::Builder::new()
+            .prefix(".mobhook-archive-")
+            .tempdir_in(parent)
+            .context("Failed to create staging dir for remote rules")?;
+        let skipped = extract_tar_gz(
+            bytes,
+            staging.path(),
+            MAX_EXTRACTED_BYTES,
+            MAX_ARCHIVE_ENTRIES,
+        )
+        .context("Failed to unpack archive")?;
         for name in skipped {
             self.logger
                 .warn(&format!("Skipped non-regular archive entry {name:?}"));
         }
-
-        self.logger.success("Downloaded remote rules");
+        if dest.exists() {
+            fs::remove_dir_all(dest)
+                .with_context(|| format!("Failed to remove {}", dest.display()))?;
+        }
+        let staged = staging.keep();
+        if let Err(e) = fs::rename(&staged, dest) {
+            fs::remove_dir_all(&staged).ok();
+            return Err(e).with_context(|| format!("Failed to install {}", dest.display()));
+        }
+        fs::write(archive_marker(dest), expected_sha256.to_ascii_lowercase())?;
+        self.touch_cache(dest);
         Ok(())
     }
 
@@ -285,9 +439,42 @@ impl<'a> RemoteSync<'a> {
     }
 }
 
-/// True for a full 40- (SHA-1) or 64-char (SHA-256) hex commit id.
-pub fn is_full_commit_sha(ref_: &str) -> bool {
-    matches!(ref_.len(), 40 | 64) && ref_.bytes().all(|b| b.is_ascii_hexdigit())
+fn archive_marker(dest: &Path) -> PathBuf {
+    let mut name = dest.file_name().unwrap_or_default().to_os_string();
+    name.push(".sha256");
+    dest.with_file_name(name)
+}
+
+fn archive_marker_matches(dest: &Path, remote: &RemoteConfig) -> bool {
+    match (fs::read_to_string(archive_marker(dest)), &remote.sha256) {
+        (Ok(found), Some(expected)) => found.trim().eq_ignore_ascii_case(expected),
+        _ => false,
+    }
+}
+
+pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<()> {
+    let actual: String = Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if !actual.eq_ignore_ascii_case(expected_hex) {
+        anyhow::bail!("SHA-256 mismatch: expected {expected_hex}, got {actual}");
+    }
+    Ok(())
+}
+
+/// Bound every libgit2 network operation. libgit2 has no timeouts by
+/// default, so a stalled server would hang `mobhook fetch` forever.
+pub fn init_transport_timeouts() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: these setters only store an int in libgit2's global options;
+        // they run once, before this process starts any libgit2 transfer.
+        unsafe {
+            let _ = git2::opts::set_server_connect_timeout_in_milliseconds(GIT_CONNECT_TIMEOUT_MS);
+            let _ = git2::opts::set_server_timeout_in_milliseconds(GIT_IO_TIMEOUT_MS);
+        }
+    });
 }
 
 /// Collect regular files under `dir` without following symlinks; symlinks are
@@ -354,6 +541,16 @@ fn extract_tar_gz<R: Read>(
     Ok(skipped)
 }
 
+/// Transport security notes:
+/// - HTTPS: libgit2 verifies the server certificate chain and host name; with
+///   no `certificate_check` callback an invalid certificate aborts the fetch.
+/// - SSH: the vendored libgit2 (1.9, libssh2 backend) checks the host key
+///   against ~/.ssh/known_hosts (hashed entries included) and rejects unknown
+///   or mismatched keys with "invalid or unknown remote ssh hostkey" unless a
+///   callback overrides it. mobhook therefore installs NO certificate_check
+///   callback: one that returned CertificateOk would disable both checks.
+///   Limitation: an @cert-authority / @revoked marker or a non-default
+///   UserKnownHostsFile in ~/.ssh/config is not honoured by libssh2.
 fn fetch_options<'cb>() -> git2::FetchOptions<'cb> {
     let mut callbacks = git2::RemoteCallbacks::new();
     callbacks.credentials(credentials_handler(git2::Config::open_default));
@@ -411,6 +608,7 @@ mod tests {
         RemoteConfig {
             url: url.to_string(),
             ref_: ref_.to_string(),
+            sha256: None,
         }
     }
 
@@ -423,12 +621,19 @@ mod tests {
     }
 
     #[test]
-    fn cache_dir_name_is_stable_sha256_prefix() {
+    fn f1_cache_dir_is_keyed_by_url_and_ref() {
         let tmp = TempDir::new().unwrap();
         let logger = Logger::quiet();
-        let dir = sync_in(&tmp, &logger).cache_dir_for("abc").unwrap();
-        // SHA-256("abc") starts with ba7816bf8f01cfea...; keeps existing caches valid.
-        assert_eq!(dir.file_name().unwrap(), "ba7816bf8f01");
+        let sync = sync_in(&tmp, &logger);
+        let url = "https://example.com/org/rules.git";
+        let main = sync.cache_dir_for(&remote(url, "main")).unwrap();
+        let pinned = sync.cache_dir_for(&remote(url, &"a".repeat(40))).unwrap();
+        let other = sync
+            .cache_dir_for(&remote("https://example.com/org/other.git", "main"))
+            .unwrap();
+        assert_ne!(main, pinned);
+        assert_ne!(main, other);
+        assert_eq!(main, sync.cache_dir_for(&remote(url, "main")).unwrap());
     }
 
     /// Local origin repo on branch `main`; returns the commit id of each commit.
@@ -501,6 +706,11 @@ mod tests {
         let logger = Logger::quiet();
         let sync = sync_in(&tmp, &logger);
         let dest = tmp.path().join("dest");
+        let mut r = remote("ssh://git@host/rules.tar.gz", "main");
+        r.sha256 = Some("a".repeat(64));
+        let err = sync.sync_archive(&r, RemoteScheme::Ssh, &dest).unwrap_err();
+        assert!(err.to_string().contains("https://"));
+        assert!(!dest.exists(), "failed sync must not leave a cache dir");
         let err = sync
             .clone_repo(
                 "ssh://git@host/rules.tar.gz",
@@ -509,8 +719,154 @@ mod tests {
                 "main",
             )
             .unwrap_err();
-        assert!(err.to_string().contains("https://"));
-        assert!(!dest.exists(), "failed clone must not leave a cache dir");
+        assert!(err.to_string().contains("downloaded"), "{err}");
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn f1_verify_rejects_wrong_head_and_local_edits() {
+        let tmp = TempDir::new().unwrap();
+        let logger = Logger::quiet();
+        let origin = tmp.path().join("origin");
+        let ids = origin_repo(&origin, &["v1", "v2"]);
+        let sync = sync_in(&tmp, &logger);
+        let cache = tmp.path().join("cache").join("x");
+        sync.clone_git(origin.to_str().unwrap(), &cache, &ids[0])
+            .unwrap();
+        let url = "https://example.com/org/rules.git";
+
+        sync.verify_git_cache(&cache, &remote(url, &ids[0]))
+            .unwrap();
+        let err = sync
+            .verify_git_cache(&cache, &remote(url, &ids[1]))
+            .unwrap_err();
+        assert!(err.to_string().contains("not the pinned commit"), "{err}");
+
+        fs::write(cache.join("presets/security/rules.toml"), "tampered").unwrap();
+        let err = sync
+            .verify_git_cache(&cache, &remote(url, &ids[0]))
+            .unwrap_err();
+        assert!(err.to_string().contains("modified locally"), "{err}");
+    }
+
+    #[test]
+    fn f1_cached_files_only_returns_verified_pinned_cache() {
+        let tmp = TempDir::new().unwrap();
+        let logger = Logger::quiet();
+        let origin = tmp.path().join("origin");
+        let ids = origin_repo(&origin, &["v1", "v2"]);
+        let sync = sync_in(&tmp, &logger);
+        let url = "https://example.com/org/rules.git";
+
+        let pinned = remote(url, &ids[0]);
+        assert!(sync.cached_files(&pinned).unwrap().is_none());
+        let dir = sync.cache_dir_for(&pinned).unwrap();
+        sync.clone_git(origin.to_str().unwrap(), &dir, &ids[0])
+            .unwrap();
+        let files = sync.cached_files(&pinned).unwrap().unwrap();
+        assert!(files.contains_key("security/rules.toml"));
+
+        // Same URL, other pinned commit: a different cache, nothing reused.
+        assert!(sync.cached_files(&remote(url, &ids[1])).unwrap().is_none());
+
+        // Cache moved to another commit behind mobhook's back: refused.
+        sync.pull(&dir, &ids[1]).unwrap();
+        assert!(sync.cached_files(&pinned).unwrap().is_none());
+    }
+
+    #[test]
+    fn f1_mismatched_pinned_cache_is_not_used_even_when_fresh() {
+        let tmp = TempDir::new().unwrap();
+        let logger = Logger::quiet();
+        let origin = tmp.path().join("origin");
+        let ids = origin_repo(&origin, &["v1", "v2"]);
+        let sync = sync_in(&tmp, &logger);
+        // Unreachable: any attempt to re-clone fails fast, without network.
+        let r = remote("https://127.0.0.1:9/org/rules.git", &ids[1]);
+        let dir = sync.cache_dir_for(&r).unwrap();
+        sync.clone_git(origin.to_str().unwrap(), &dir, &ids[0])
+            .unwrap();
+        sync.touch_cache(&dir);
+
+        assert!(sync.sync_and_get_files(&r).is_err());
+        assert!(!dir.exists(), "unverified cache must be discarded");
+    }
+
+    #[test]
+    fn f12_archive_checksum_is_verified_before_unpacking() {
+        let tmp = TempDir::new().unwrap();
+        let logger = Logger::quiet();
+        let sync = sync_in(&tmp, &logger);
+        let archive = tar_gz(|b| add_file(b, "presets/security/gitleaks.toml", b"x = 1"));
+        let good: String = Sha256::digest(&archive)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let dest = tmp.path().join("cache").join("arch");
+
+        let err = sync
+            .install_archive(&archive, &"0".repeat(64), &dest)
+            .unwrap_err();
+        assert!(err.to_string().contains("mismatch"), "{err}");
+        assert!(!dest.exists());
+
+        sync.install_archive(&archive, &good, &dest).unwrap();
+        assert!(dest.join("presets/security/gitleaks.toml").is_file());
+        let mut r = remote("https://example.com/rules.tar.gz", "main");
+        r.sha256 = Some(good.clone());
+        assert!(archive_marker_matches(&dest, &r));
+        r.sha256 = Some("1".repeat(64));
+        assert!(!archive_marker_matches(&dest, &r));
+    }
+
+    #[test]
+    fn f12_stale_archive_cache_is_redownloaded_not_pulled() {
+        let tmp = TempDir::new().unwrap();
+        let logger = Logger::quiet();
+        let sync = sync_in(&tmp, &logger);
+        let mut r = remote("https://127.0.0.1:9/rules.tar.gz", "main");
+        r.sha256 = Some("a".repeat(64));
+        let dir = sync.cache_dir_for(&r).unwrap();
+        fs::create_dir_all(dir.join("presets")).unwrap();
+
+        let err = format!("{:#}", sync.sync_and_get_files(&r).unwrap_err());
+        assert!(err.contains("download"), "{err}");
+        assert!(!err.contains("cached remote repo"), "{err}");
+    }
+
+    #[test]
+    fn f12_zip_remote_is_refused_before_network() {
+        let tmp = TempDir::new().unwrap();
+        let logger = Logger::quiet();
+        let sync = sync_in(&tmp, &logger);
+        let mut r = remote("https://127.0.0.1:9/rules.zip", "main");
+        r.sha256 = Some("a".repeat(64));
+        let err = format!("{:#}", sync.sync_and_get_files(&r).unwrap_err());
+        assert!(err.contains(".zip"), "{err}");
+    }
+
+    #[test]
+    fn f16_transport_timeouts_are_set() {
+        init_transport_timeouts();
+        // SAFETY: getters only read libgit2's global options.
+        unsafe {
+            assert_eq!(
+                git2::opts::get_server_connect_timeout_in_milliseconds().unwrap(),
+                GIT_CONNECT_TIMEOUT_MS
+            );
+            assert_eq!(
+                git2::opts::get_server_timeout_in_milliseconds().unwrap(),
+                GIT_IO_TIMEOUT_MS
+            );
+        }
+    }
+
+    #[test]
+    fn f16_libgit2_checks_ssh_known_hosts() {
+        // libgit2 >= 1.4 with libssh2 verifies SSH host keys against
+        // ~/.ssh/known_hosts when no certificate_check callback is installed.
+        let (major, minor, _) = git2::Version::get().libgit2_version();
+        assert!((major, minor) >= (1, 4), "libgit2 {major}.{minor}");
     }
 
     #[test]

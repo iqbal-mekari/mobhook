@@ -3,12 +3,19 @@
 # macOS
 .DS_Store
 
-# Secrets and credentials
+# Secrets and credentials (`.env*` also covers .env and .env.*)
 .env*
 *.pem
 *.key
 *.p12
+*.pfx
 *.jks
+*.keystore
+*.p8
+*.mobileprovision
+key.properties
+keystore.properties
+credentials.json
 google-services.json
 GoogleService-Info.plist
 

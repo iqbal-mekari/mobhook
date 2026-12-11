@@ -1,14 +1,43 @@
+# Dependabot version updates. Security updates additionally require
+# "Dependabot alerts" and "Dependabot security updates" to be enabled in the
+# repository settings (see SECURITY.md).
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    # Let a fresh action release age a week before proposing it (a hijacked
+    # release is usually caught within days). Security updates ignore cooldown.
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: "chore(ci)"
+    groups:
+      actions-security:
+        applies-to: security-updates
+        patterns: ["*"]
+      actions-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+        patterns: ["*"]
+
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 10
     commit-message:
       prefix: "chore(deps)"
+    groups:
+      # All RustSec-driven lockfile fixes land in one PR so none is left behind.
+      cargo-security:
+        applies-to: security-updates
+        patterns: ["*"]
+      # Routine semver-compatible bumps batched; majors stay one PR each.
+      cargo-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+        patterns: ["*"]

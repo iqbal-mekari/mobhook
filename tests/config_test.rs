@@ -299,3 +299,198 @@ fn test_validate_catches_config_built_in_code() {
     );
     assert!(config.validate().is_err());
 }
+
+// --- Security regression tests (F5, F6, F10, F11, F12) ---
+
+fn remote_yaml_full(url: &str, extra: &str) -> String {
+    format!("mode: blocking\nremote:\n  url: \"{url}\"\n{extra}")
+}
+
+/// Obviously fake token-shaped strings, built at runtime so no literal
+/// secret-like value lives in the source.
+fn fake_token(prefix: &str) -> String {
+    format!("{prefix}{}", "0".repeat(36))
+}
+
+#[test]
+fn test_f10_rejects_query_and_fragment_in_remote_url() {
+    let query = format!(
+        "https://example.com/org/rules.git?access_token={}",
+        "0".repeat(20)
+    );
+    for url in [
+        query.as_str(),
+        "https://example.com/org/rules.git?ref=main",
+        "https://example.com/org/rules.git#frag",
+        "ssh://git@example.com/org/rules.git?x=1",
+        "git@example.com:org/rules.git?x=1",
+        "git@example.com:org/rules.git#x",
+    ] {
+        let err = MobhookConfig::parse(&remote_yaml(url)).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("remote.url"), "{url}: {msg}");
+        assert!(!msg.contains(&"0".repeat(20)), "token echoed: {msg}");
+    }
+}
+
+#[test]
+fn test_f10_rejects_token_like_ssh_usernames() {
+    let mut users = vec![
+        fake_token("ghp_"),
+        fake_token("gho_"),
+        fake_token("ghs_"),
+        fake_token("ghu_"),
+        fake_token("github_pat_"),
+        fake_token("glpat-"),
+        fake_token("ATBB"),
+        // Short but carrying a known token prefix.
+        "ghp_x".to_string(),
+        "glpat-x".to_string(),
+        // Long high-entropy string without a known prefix.
+        "q8z3k1m9x7v2c5b4n6".to_string(),
+        "Admin".to_string(),
+    ];
+    users.push("a".repeat(40));
+    for user in users {
+        for url in [
+            format!("{user}@github.com:org/rules.git"),
+            format!("ssh://{user}@github.com/org/rules.git"),
+        ] {
+            let err = MobhookConfig::parse(&remote_yaml(&url)).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("remote.url"), "{url}: {msg}");
+            if user.len() > 8 {
+                assert!(!msg.contains(&user), "user name echoed: {msg}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_f10_accepts_conventional_ssh_users() {
+    for url in [
+        "git@github.com:org/rules.git",
+        "ssh://git@github.com/org/rules.git",
+        "deploy@git.example.com:org/rules.git",
+        "ci-bot@git.example.com:org/rules.git",
+        "ssh://gitlab-runner@git.example.com:2222/org/rules.git",
+        "https://github.com/org/rules.git",
+    ] {
+        assert!(MobhookConfig::parse(&remote_yaml(url)).is_ok(), "{url}");
+    }
+}
+
+#[test]
+fn test_f11_rejects_unsafe_remote_refs() {
+    for r in [
+        "main:refs/heads/x",
+        "refs/heads/*",
+        "HEAD^",
+        "HEAD~1",
+        "main@{1}",
+        "@",
+        "a..b",
+        "-x",
+        "--upload-pack=x",
+        "a b",
+        "a\\tb",
+        "a\\u0001b",
+        "''",
+        "refs/heads/",
+        "/main",
+        ".hidden",
+        "a/.hidden",
+        "x.lock",
+        "a//b",
+        "a\\\\b",
+        "a?b",
+        "a[b",
+        "main.",
+    ] {
+        let yaml = remote_yaml_full(
+            "https://github.com/org/rules.git",
+            &format!("  ref: \"{r}\"\n").replace("\"''\"", "''"),
+        );
+        let err = MobhookConfig::parse(&yaml);
+        assert!(err.is_err(), "accepted ref {r:?}");
+        assert!(
+            format!("{:#}", err.unwrap_err()).contains("remote.ref"),
+            "{r:?}"
+        );
+    }
+}
+
+#[test]
+fn test_f11_accepts_safe_refs_and_full_shas() {
+    let sha1 = "0123456789abcdef0123456789abcdef01234567".to_string();
+    let sha256 = "a".repeat(64);
+    for r in [
+        "main",
+        "v1.2.3",
+        "release/1.0",
+        "feature/x-y_z",
+        "refs/tags/v1",
+        sha1.as_str(),
+        sha256.as_str(),
+    ] {
+        let yaml = remote_yaml_full(
+            "https://github.com/org/rules.git",
+            &format!("  ref: \"{r}\"\n"),
+        );
+        let config = MobhookConfig::parse(&yaml).unwrap();
+        assert_eq!(config.remote.unwrap().ref_, r);
+    }
+}
+
+#[test]
+fn test_f12_archive_remote_requires_valid_sha256() {
+    let url = "https://example.com/rules.tar.gz";
+    let err = MobhookConfig::parse(&remote_yaml(url)).unwrap_err();
+    assert!(format!("{err:#}").contains("remote.sha256"), "{err:#}");
+
+    for bad in ["abc", &"g".repeat(64), &"a".repeat(63)] {
+        let yaml = remote_yaml_full(url, &format!("  sha256: \"{bad}\"\n"));
+        let err = MobhookConfig::parse(&yaml).unwrap_err();
+        assert!(format!("{err:#}").contains("remote.sha256"), "{err:#}");
+    }
+
+    let good = "b".repeat(64);
+    let yaml = remote_yaml_full(url, &format!("  sha256: \"{good}\"\n"));
+    let config = MobhookConfig::parse(&yaml).unwrap();
+    assert_eq!(
+        config.remote.unwrap().sha256.as_deref(),
+        Some(good.as_str())
+    );
+
+    let yaml = remote_yaml_full(
+        "https://example.com/rules.tgz",
+        &format!("  sha256: \"{good}\"\n"),
+    );
+    assert!(MobhookConfig::parse(&yaml).is_ok());
+}
+
+#[test]
+fn test_f12_zip_archive_remote_is_rejected() {
+    let good = "b".repeat(64);
+    let yaml = remote_yaml_full(
+        "https://example.com/rules.zip",
+        &format!("  sha256: \"{good}\"\n"),
+    );
+    let err = MobhookConfig::parse(&yaml).unwrap_err();
+    assert!(format!("{err:#}").contains(".zip"), "{err:#}");
+}
+
+#[test]
+fn test_f6_default_template_mode_is_blocking() {
+    let config = MobhookConfig::parse(&MobhookConfig::default_yaml()).unwrap();
+    assert_eq!(config.mode, HookMode::Blocking);
+    assert!(MobhookConfig::default_yaml().contains("\nmode: blocking\n"));
+}
+
+#[test]
+fn test_f5_rejects_step_names_equal_to_hook_types() {
+    for name in ["pre-commit", "pre-push", "commit-msg", "post-checkout"] {
+        let err = MobhookConfig::parse(&hooks_yaml("pre-push", name)).unwrap_err();
+        assert!(format!("{err:#}").contains("hook type"), "{name}: {err:#}");
+    }
+}
