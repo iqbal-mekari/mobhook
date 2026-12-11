@@ -901,7 +901,6 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
- "thiserror",
 ]
 
 [[package]]
