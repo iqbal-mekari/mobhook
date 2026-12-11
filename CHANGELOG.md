@@ -53,8 +53,13 @@ Security hardening release. Several defaults change; see **Upgrading** below.
 - `security` preset: scans the pushed commits (local) and the branch range plus tracked tree
   (CI) instead of the working tree; secrets added and later deleted are caught. Commits that
   add signing material are blocked, by name (`.jks`, `.keystore`, `.bks`, `.jceks`, `.p12`,
-  `.pfx`, `.p8`, `.mobileprovision`, also with a `.b64`/`.base64`/`.txt` suffix) or by keystore
-  content.
+  `.pfx`, `.p8`, `.mobileprovision`, also with a `.b64`/`.base64`/`.txt`/`.zip`/`.gz`/`.bak`/
+  `.old`/`.orig` suffix) or by content (Java KeyStore, JCEKS and PKCS#12 headers, raw or
+  base64), whatever the file is called.
+- `ci-security-scan.sh`: Python runs isolated (`-I`, outside the scanned repo), so a committed
+  `pip/` or `sitecustomize.py` can no longer run code during the scanner install; gitleaks runs
+  from a private copy re-verified before each run; paths that collide on case-insensitive file
+  systems are each scanned; semgrep's version check and metrics are off.
 - `security` preset: shallow CI clones are deepened (or the scan fails); secrets added inside
   octopus merges, and tags pointing at trees or blobs, are scanned; tree exports ignore
   `.gitattributes` (`working-tree-encoding`, `export-ignore`); committed `build/`, `.dart_tool/`
@@ -93,6 +98,10 @@ Security hardening release. Several defaults change; see **Upgrading** below.
 - A repository path containing a newline no longer misplaces mobhook's state outside `.git`.
 
 ### Changed
+- `security` preset (local hook): mobsfscan findings no longer block a push unless
+  `FAIL_ON_FINDINGS=1`, matching CI.
+- `scan-summary.json` `status` is now `pass`, `warn`, `fail` or `error` and always matches the
+  exit code (non-blocking findings were reported as `fail`).
 - `mobhook init` writes `mode: blocking` (was `warning`), matching the documented default.
 - `MOBHOOK=0` only skips hooks (with one stderr line); it no longer disables the CLI.
 - `mobhook doctor` exits 1 when it finds an issue, and checks that `gitleaks`, `mobsfscan`,
@@ -120,7 +129,7 @@ Security hardening release. Several defaults change; see **Upgrading** below.
 - Customised `gitleaks.toml`/`.mobsf`: review with `mobhook diff-preset security`, then add
   the `# mobhook: reviewed-against <version>` first line (needed again after each upgrade).
 - CI: the scan now fails on secrets; set `SECRET_SCAN_BLOCKING=false` only as a temporary
-  opt-out. Runners need jq, curl, tar, sha256sum or shasum, and Python 3.11–3.13 with venv
+  opt-out. Runners need jq, curl, tar, perl, sha256sum or shasum, and Python 3.11–3.13 with venv
   (Linux with glibc ≥ 2.34, or macOS arm64; Intel macOS is not supported); pipx is no longer
   needed.
 - Committed build outputs or report directories are now scanned: remove them from git or add

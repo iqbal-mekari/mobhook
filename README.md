@@ -136,9 +136,10 @@ Preset scripts (`*.sh`) are restored from the bundled version on every `update`,
 **Local hook (`.mobhook/security/script.sh`)**
 
 - Scans the commits being pushed (`gitleaks git` over the pushed range), so a secret added and later deleted on the branch is still caught, and git-ignored local files such as `.env` are not scanned.
-- Blocks pushing signing material, by name (`.jks`, `.keystore`, `.bks`, `.jceks`, `.p12`, `.pfx`, `.p8`, `.mobileprovision`, also with a `.b64`/`.base64`/`.txt` suffix) and by content (Java KeyStore/JCEKS magic bytes).
+- Blocks pushing signing material, by name (`.jks`, `.keystore`, `.bks`, `.jceks`, `.p12`, `.pfx`, `.p8`, `.mobileprovision`, also with a `.b64`/`.base64`/`.txt`/`.zip`/`.gz`/`.bak`/`.old`/`.orig` suffix) and by content (Java KeyStore, JCEKS and PKCS#12 headers, raw or base64), whatever the file is called.
 - Also scans a pushed tag that points directly at a tree or blob, and runs mobsfscan on the pushed commit's files, not the working tree.
-- Requires `gitleaks`, `mobsfscan` and `semgrep` on `PATH`; a missing scanner blocks the push and prints the install command. The hook never installs anything. `MOBHOOK_ALLOW_MISSING_SCANNERS=1` downgrades a missing scanner to a warning.
+- mobsfscan findings are reported as warnings and block the push only with `FAIL_ON_FINDINGS=1` (same as CI); a mobsfscan error always blocks.
+- Requires `gitleaks`, `mobsfscan`, `semgrep`, `jq` and `perl` on `PATH` (or in `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`; `MOBHOOK_EXTRA_TOOL_DIRS` overrides that list); a missing scanner blocks the push and prints the install command. The hook never installs anything. `MOBHOOK_ALLOW_MISSING_SCANNERS=1` downgrades a missing scanner to a warning.
 - Run manually, it scans `origin/<default branch>..HEAD` (`BASE_BRANCH` overrides the base).
 - False positive: add its fingerprint (`file:rule:line`, repo-relative) as one line in `.gitleaksignore` at the repo root and commit it.
 
@@ -146,11 +147,12 @@ Preset scripts (`*.sh`) are restored from the bundled version on every `update`,
 
 - Scans the branch's commits (`BASE_BRANCH..HEAD`) and the tracked tree, with pinned, checksum-verified scanner versions installed into a private cache.
 - Fails on any gitleaks or signing-material finding, and on any scanner error. mobsfscan findings are reported but do not fail unless `FAIL_ON_FINDINGS=1`.
-- Writes JSON reports to `.hook-reports/` (secrets, commit authors and messages, and raw source snippets are stripped). Keep them as CI artifacts.
+- Writes JSON reports to `.hook-reports/` (secrets, commit authors and messages, and raw source snippets are stripped). Keep them as CI artifacts. `scan-summary.json` `status` matches the exit code: `pass` (no findings), `warn` (findings that do not fail this run), `fail` (blocking findings), `error` (scanner error or aborted run).
+- Python runs isolated (`-I`, outside the scanned repo), and gitleaks runs from a private copy re-verified before each run, so files committed in the scanned repo cannot change the scanners.
 - A shallow clone is deepened until the whole `BASE_BRANCH..HEAD` range is present; if that fails, the scan fails. `clone: depth: full` avoids the extra fetches.
 - The tree is exported as stored in git, ignoring `.gitattributes` (`working-tree-encoding`, `export-ignore`).
 - gitleaks in the scanner cache is re-verified by SHA-256 on every run; the Python venv is not. Do not share `SECURITY_TOOLS_DIR` between pipelines of different trust (e.g. untrusted PR builds and release builds).
-- Needs on the runner: git, jq, curl, tar, `sha256sum` or `shasum`, and Python 3.11–3.13 with the `venv` module (Debian/Ubuntu: `python3-venv`). Supported runners: Linux x86_64/arm64 with glibc ≥ 2.34, and macOS arm64 (not Intel macOS).
+- Needs on the runner: git, jq, curl, tar, perl, `sha256sum` or `shasum`, and Python 3.11–3.13 with the `venv` module (Debian/Ubuntu: `python3-venv`). Supported runners: Linux x86_64/arm64 with glibc ≥ 2.34, and macOS arm64 (not Intel macOS).
 
 | Variable | Effect |
 |----------|--------|
