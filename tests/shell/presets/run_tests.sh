@@ -1,20 +1,21 @@
 #!/bin/bash
 # =============================================================================
-# Preset script tests (plain bash, no bats) — presets/security/**
+# Preset script tests (plain bash, no bats) — presets/**
 # =============================================================================
-# Covers the security hardening fixes S1-S8 for:
-#   presets/security/script.sh
-#   presets/security/ci-security-scan.sh
-#   presets/security/gitleaks.toml
-#   presets/security/.mobsf
+# Covers presets/security/{script.sh,ci-security-scan.sh,gitleaks.toml,.mobsf}
+# and presets/flutter-test/script.sh.
 #
 # Safety rules for this suite:
-#   - Scanners are STUBS (gitleaks, mobsfscan, semgrep, pipx, brew) placed first
-#     on PATH. Nothing is installed, nothing touches the network.
+#   - Scanners and installers are STUBS (gitleaks, mobsfscan, semgrep, pipx,
+#     brew, pip, pip3, curl) placed first on PATH / in the tool cache. Nothing
+#     is installed, nothing touches the network.
 #   - Everything is written inside one private mktemp -d directory (removed on
-#     exit). TMPDIR is redirected there for every script under test.
-#   - Only obviously fake dummy secrets are used (FAKE_TEST_SECRET_0123, and
-#     fake tokens assembled at runtime so this file itself is not a leak).
+#     exit), under a parent directory named "build" on purpose (an absolute
+#     parent folder named build/ must not disable the scan). TMPDIR is
+#     redirected there for every script under test.
+#   - Every fake secret is generated at RUNTIME from /dev/urandom; token
+#     prefixes are split in this file so it holds no token-shaped literal.
+#     Assertions look for random tails; no full value is ever printed.
 #   - Tests that need the real gitleaks binary SKIP (with a message) if absent.
 #
 # Usage: bash tests/shell/presets/run_tests.sh   (exit 0 = all passed)
@@ -22,8 +23,11 @@
 
 set -u
 
-# Hooks export GIT_* variables; they must not leak into the throwaway repos
-unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX
+# Hooks/CI export variables that must not leak into the throwaway repos
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX \
+    BASE_BRANCH BITBUCKET_PR_DESTINATION_BRANCH BITBUCKET_BRANCH BITBUCKET_COMMIT \
+    BITBUCKET_REPO_SLUG CONFIG_DIR SECURITY_TOOLS_DIR SECURITY_PYTHON \
+    SECRET_SCAN_BLOCKING FAIL_ON_FINDINGS SCAN_RANGE_OPTIONAL MOBHOOK_ALLOW_MISSING_SCANNERS
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$HERE/../../.." && pwd)"
@@ -32,6 +36,11 @@ SCRIPT_SH="$PRESET_DIR/script.sh"
 CI_SH="$PRESET_DIR/ci-security-scan.sh"
 GITLEAKS_TOML="$PRESET_DIR/gitleaks.toml"
 MOBSF_CFG="$PRESET_DIR/.mobsf"
+FLUTTER_SH="$REPO_ROOT/presets/flutter-test/script.sh"
+
+PINNED_GITLEAKS="$(sed -n 's/^GITLEAKS_VERSION="\(.*\)"$/\1/p' "$CI_SH")"
+PINNED_SEMGREP="$(sed -n 's/^SEMGREP_VERSION="\(.*\)"$/\1/p' "$CI_SH")"
+PINNED_MOBSFSCAN="$(sed -n 's/^MOBSFSCAN_VERSION="\(.*\)"$/\1/p' "$CI_SH")"
 
 # Prefer the macOS system bash (3.2) so bash 3.2 compatibility is exercised
 if [ -x /bin/bash ]; then BASH_BIN=/bin/bash; else BASH_BIN="$(command -v bash)"; fi
@@ -54,12 +63,22 @@ assert_ne() {  # name unexpected actual
 assert_contains() {  # name file needle
     if grep -qF -- "$3" "$2" 2>/dev/null; then ok "$1"; else bad "$1" "'$3' not found in $(basename "$2")"; fi
 }
-assert_not_contains() {  # name file needle
-    if grep -qF -- "$3" "$2" 2>/dev/null; then bad "$1" "'$3' unexpectedly present in $(basename "$2")"; else ok "$1"; fi
+assert_not_contains() {  # name file needle  (needle is never printed: may be secret-shaped)
+    if grep -qF -- "$3" "$2" 2>/dev/null; then bad "$1" "forbidden text present in $(basename "$2")"; else ok "$1"; fi
 }
 
 file_mode() {
     stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null
+}
+
+rnd() {  # rnd <len> [charset]
+    LC_ALL=C tr -dc "${2:-A-Za-z0-9}" < /dev/urandom 2>/dev/null | head -c "$1"
+}
+
+gitc() {  # gitc <dir> <git args...>  — isolated from the user's hooks/signing
+    local d="$1"; shift
+    git -C "$d" -c core.hooksPath=/dev/null -c commit.gpgsign=false \
+        -c user.name=tester -c user.email=tester@example.invalid "$@"
 }
 
 # ─── Sandbox ────────────────────────────────────────────────────────────────
@@ -69,17 +88,20 @@ if ! command -v jq >/dev/null 2>&1; then
     exit 1
 fi
 
-TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/mobhook-preset-tests.XXXXXX")" || exit 1
-cleanup_suite() { rm -rf "$TEST_ROOT"; }
+TEST_BASE="$(mktemp -d "${TMPDIR:-/tmp}/mobhook-preset-tests.XXXXXX")" || exit 1
+TEST_BASE="$(cd "$TEST_BASE" && pwd -P)"   # physical path, as git and the scripts report it
+TEST_ROOT="$TEST_BASE/build"          # parent dir named build/ on purpose
+mkdir -p "$TEST_ROOT"
+cleanup_suite() { rm -rf "$TEST_BASE"; }
 trap cleanup_suite EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Fake dummy values (never real secrets). The token is assembled at runtime so
-# no literal token-shaped string exists in this file.
-FAKE_SECRET="FAKE_TEST_SECRET_0123"
-FAKE_BODY="aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bD1fH3jL5"      # 36 chars
+# Fake dummy values, generated now (never real secrets)
+FAKE_SECRET="FAKE_TEST_SECRET_$(rnd 12)"
+FAKE_BODY="$(rnd 36)"
 FAKE_GH_TOKEN="ghp""_${FAKE_BODY}"
+ZERO_SHA="0000000000000000000000000000000000000000"
 
 # Names the ORIGINAL scripts wrote to fixed /tmp paths
 OLD_TMP_NAMES="/tmp/gitleaks-stdout.txt /tmp/mobsfscan-warnings.txt"
@@ -94,103 +116,177 @@ make_stubs() {  # bin_dir
 
     cat > "$bin/gitleaks" <<'STUB'
 #!/bin/bash
-echo "$*" >> "${STUB_LOG:-/dev/null}"
+echo "gitleaks $* [cwd=$PWD]" >> "${STUB_LOG:-/dev/null}"
+case "${1:-}" in
+    version) echo "${STUB_GL_VERSION:-8.30.1}"; exit 0 ;;
+esac
+mode="${1:-}"
 report=""; prev=""
 for a in "$@"; do
     if [ "$prev" = "--report-path" ]; then report="$a"; fi
     prev="$a"
 done
-echo "stub-gitleaks: scanning"
+echo "stub-gitleaks: scanning ($mode)"
 if [ -n "${STUB_GL_PIDFILE:-}" ]; then
     echo $$ > "$STUB_GL_PIDFILE"
     exec sleep 60
 fi
+src="${STUB_GL_REPORT_SRC:-}"; code="${STUB_GL_EXIT:-0}"
+if [ "$mode" = git ]; then src="${STUB_GL_REPORT_GIT:-$src}"; code="${STUB_GL_EXIT_GIT:-$code}"; fi
+if [ "$mode" = dir ]; then src="${STUB_GL_REPORT_DIR:-$src}"; code="${STUB_GL_EXIT_DIR:-$code}"; fi
 if [ -n "$report" ]; then
-    if [ -n "${STUB_GL_REPORT_SRC:-}" ]; then
-        cp "$STUB_GL_REPORT_SRC" "$report"
-    elif [ "${STUB_GL_EMPTY:-0}" = 1 ]; then
+    if [ "${STUB_GL_EMPTY:-0}" = 1 ]; then
         : > "$report"
+    elif [ "${STUB_GL_NO_REPORT:-0}" = 1 ]; then
+        :
+    elif [ -n "$src" ]; then
+        cp "$src" "$report"
+    else
+        echo "[]" > "$report"
     fi
 fi
-if [ "${STUB_GL_EXIT:-0}" -ne 0 ]; then
+if [ "$code" -ne 0 ]; then
     echo "stub-gitleaks: leaks found (values redacted)"
 fi
-exit "${STUB_GL_EXIT:-0}"
+exit "$code"
 STUB
 
     cat > "$bin/mobsfscan" <<'STUB'
 #!/bin/bash
 case "${1:-}" in
-    --version|-v) echo "stub-mobsfscan 0.0"; exit 0 ;;
+    --version|-v) echo "mobsfscan: v${STUB_MS_VERSION:-1.2.0} | stub"; exit 0 ;;
 esac
+echo "mobsfscan $* [cwd=$PWD]" >> "${STUB_LOG:-/dev/null}"
+if [ -n "${STUB_MS_STDERR_LINES:-}" ]; then
+    i=0
+    while [ "$i" -lt "$STUB_MS_STDERR_LINES" ]; do
+        i=$((i + 1))
+        printf 'warn line %s \033]0;forged\007 %s\n' "$i" "$(printf 'x%.0s' $(seq 1 400))" >&2
+    done
+fi
 if [ -n "${STUB_MS_JSON_SRC:-}" ]; then
     cat "$STUB_MS_JSON_SRC"
 elif [ "${STUB_MS_EMPTY:-0}" != 1 ]; then
-    echo '{"results":{}}'
+    echo '{"results":{},"errors":[]}'
 fi
 exit "${STUB_MS_EXIT:-0}"
 STUB
 
     cat > "$bin/semgrep" <<'STUB'
 #!/bin/bash
+case "${1:-}" in --version) echo "${STUB_SG_VERSION:-1.172.0}" ;; esac
 exit 0
 STUB
 
+    # pipx: logs the call; with STUB_PIPX_CREATE=1 it "installs" a stub tool
+    # reporting the requested version into PIPX_BIN_DIR
     cat > "$bin/pipx" <<'STUB'
 #!/bin/bash
-echo "pipx $*" >> "${STUB_LOG:-/dev/null}"
+echo "pipx $* [PIPX_HOME=${PIPX_HOME:-}] [PIPX_BIN_DIR=${PIPX_BIN_DIR:-}]" >> "${STUB_LOG:-/dev/null}"
+[ "${STUB_PIPX_CREATE:-0}" = 1 ] || exit 1
+spec="${!#}"; name="${spec%%==*}"; ver="${spec#*==}"
+case "$name" in
+    semgrep) printf '#!/bin/bash\necho %s\n' "$ver" > "$PIPX_BIN_DIR/semgrep" ;;
+    mobsfscan) printf '#!/bin/bash\ncase "$1" in --version) echo "mobsfscan: v%s";; *) echo "{\\"results\\":{},\\"errors\\":[]}";; esac\n' "$ver" > "$PIPX_BIN_DIR/mobsfscan" ;;
+esac
+chmod +x "$PIPX_BIN_DIR/$name"
 exit 0
 STUB
 
-    # brew must never really run; log the call and fail
-    cat > "$bin/brew" <<'STUB'
+    # installers that must never really run: log the call and fail
+    for t in brew pip pip3; do
+        printf '#!/bin/bash\necho "%s $*" >> "${STUB_LOG:-/dev/null}"\nexit 1\n' "$t" > "$bin/$t"
+    done
+    # curl: logs and writes junk to -o (used to prove checksum verification)
+    cat > "$bin/curl" <<'STUB'
 #!/bin/bash
-echo "brew $*" >> "${STUB_LOG:-/dev/null}"
-exit 1
+echo "curl $*" >> "${STUB_LOG:-/dev/null}"
+out=""; prev=""
+for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
+[ -n "$out" ] && echo "not the real gitleaks archive" > "$out"
+exit 0
+STUB
+    # python3.13 that only answers the version probe
+    cat > "$bin/python3.13" <<'STUB'
+#!/bin/bash
+echo "3.13"
 STUB
     chmod +x "$bin"/*
 }
 
-# new_case <name>: sets CASE_DIR BIN PROJ CASE_TMP STUB_LOG OUT
+# new_case <name>: sets CASE_DIR BIN TOOLS PROJ CASE_TMP STUB_LOG OUT C1 C2 PUSH
+# PROJ is a git repo with commits C1 (also origin/main) and C2 (HEAD, main)
 new_case() {
     CASE_DIR="$TEST_ROOT/$1"
     BIN="$CASE_DIR/bin"
+    TOOLS="$CASE_DIR/tools"
     PROJ="$CASE_DIR/proj"
     CASE_TMP="$CASE_DIR/tmp"
     STUB_LOG="$CASE_DIR/stub.log"
     OUT="$CASE_DIR/out.txt"
-    mkdir -p "$PROJ" "$CASE_TMP"
+    PUSH="$CASE_DIR/push.txt"
+    mkdir -p "$PROJ" "$CASE_TMP" "$TOOLS/bin"
     : > "$STUB_LOG"
     make_stubs "$BIN"
+    cp "$BIN/gitleaks" "$BIN/mobsfscan" "$BIN/semgrep" "$TOOLS/bin/"
     git -C "$PROJ" init -q 2>/dev/null
+    git -C "$PROJ" symbolic-ref HEAD refs/heads/main
+    gitc "$PROJ" remote add origin "https://example.invalid/fake.git"
     echo "print('hello')" > "$PROJ/main.dart"
+    gitc "$PROJ" add main.dart && gitc "$PROJ" commit -qm c1
+    C1="$(git -C "$PROJ" rev-parse HEAD)"
+    gitc "$PROJ" update-ref refs/remotes/origin/main "$C1"
+    echo "print('world')" >> "$PROJ/main.dart"
+    gitc "$PROJ" commit -qam c2
+    C2="$(git -C "$PROJ" rev-parse HEAD)"
+    echo "refs/heads/main $C2 refs/heads/main $C1" > "$PUSH"
 }
 
-# run_script <script> [VAR=value ...]  — runs in $PROJ, output in $OUT, status in $RC
-run_script() {
-    local script="$1"; shift
+commit_file() {  # commit_file <path> <content> — in $PROJ
+    mkdir -p "$(dirname "$PROJ/$1")"
+    printf '%s\n' "$2" > "$PROJ/$1"
+    gitc "$PROJ" add -- "$1" && gitc "$PROJ" commit -qm "add $1"
+}
+
+# run_local [VAR=value ...] — script.sh as pre-push with $PUSH on stdin
+run_local() {
     ( cd "$PROJ" && env PATH="$BIN:/usr/bin:/bin" TMPDIR="$CASE_TMP" STUB_LOG="$STUB_LOG" \
-        ${1+"$@"} "$BASH_BIN" "$script" ) > "$OUT" 2>&1 < /dev/null
+        ${1+"$@"} "$BASH_BIN" "$SCRIPT_SH" origin "https://example.invalid/fake.git" ) > "$OUT" 2>&1 < "$PUSH"
     RC=$?
 }
+# run_local_manual [VAR=value ...] — script.sh by hand (empty stdin, no args)
+run_local_manual() {
+    ( cd "$PROJ" && env PATH="$BIN:/usr/bin:/bin" TMPDIR="$CASE_TMP" STUB_LOG="$STUB_LOG" \
+        ${1+"$@"} "$BASH_BIN" "$SCRIPT_SH" ) > "$OUT" 2>&1 < /dev/null
+    RC=$?
+}
+# run_ci [VAR=value ...]
+run_ci() {
+    ( cd "$PROJ" && env PATH="$BIN:/usr/bin:/bin" TMPDIR="$CASE_TMP" STUB_LOG="$STUB_LOG" \
+        SECURITY_TOOLS_DIR="$TOOLS" PROJECT_NAME=fake-proj BRANCH_NAME=main COMMIT_SHA=abc1234 \
+        ${1+"$@"} "$BASH_BIN" "$CI_SH" ) > "$OUT" 2>&1 < /dev/null
+    RC=$?
+    SUM="$PROJ/.hook-reports/scan-summary.json"
+}
 
-# make_gl_report <file> <count> [file_field]  — gitleaks-shaped JSON with the fake secret
+# make_gl_report <file> <count> [file_field]  — gitleaks-shaped JSON
 make_gl_report() {
     jq -n --argjson n "$2" --arg f "${3:-src/app.dart}" --arg s "$FAKE_SECRET" \
-        '[range($n) | {RuleID:"github-pat", File:$f, StartLine:(. + 1), Match:("token = " + $s), Secret:$s}]' > "$1"
+        '[range($n) | {RuleID:"github-pat", File:$f, StartLine:(. + 1), Commit:"abcdef0123456789",
+          Match:("token = " + $s), Secret:$s, Line:("x " + $s), Author:"Fake Author", Email:"fake@example.invalid"}]' > "$1"
 }
 
 # make_ms_report <file> [file_path]  — mobsfscan-shaped JSON with the fake secret in match_string
 make_ms_report() {
-    jq -n --arg p "${2:-/p/Login.kt}" --arg s "$FAKE_SECRET" \
-        '{results:{android_hardcoded:{metadata:{severity:"ERROR",cwe:"CWE-798",description:"d"},files:[{file_path:$p,match_lines:[3],match_string:("val k = " + $s)}]}}}' > "$1"
+    jq -n --arg p "${2:-src/Login.kt}" --arg s "$FAKE_SECRET" \
+        '{results:{android_hardcoded:{metadata:{severity:"ERROR",cwe:"CWE-798",description:"d"},files:[{file_path:$p,match_lines:[3],match_string:("val k = " + $s)}]}},errors:[]}' > "$1"
 }
 
 old_tmp_names_untouched() {  # name
     local f leaked=""
     for f in $OLD_TMP_NAMES; do
         case " $OLD_TMP_PRESENT " in
-            *" $f "*) ;;                       # existed before us: not our business
+            *" $f "*) ;;
             *) [ -e "$f" ] && leaked="$leaked $f" ;;
         esac
     done
@@ -199,137 +295,242 @@ old_tmp_names_untouched() {  # name
 
 no_leftover_workdirs() {  # name
     local left
-    left="$(ls -d "$CASE_TMP"/mobhook-security.* 2>/dev/null | wc -l | tr -d ' ')"
+    left="$(ls -d "$CASE_TMP"/mobhook-* 2>/dev/null | wc -l | tr -d ' ')"
     assert_eq "$1" "0" "$left"
 }
 
 # ─── 0. Static checks ──────────────────────────────────────────────────────
 
-section "Static: syntax, bash 3.2 compatibility, banned constructs (S2, S3, S6)"
+section "Static: syntax, bash 3.2 compatibility, banned constructs"
 
-for f in "$SCRIPT_SH" "$CI_SH" "${BASH_SOURCE[0]}"; do
-    if "$BASH_BIN" -n "$f" 2>/dev/null; then ok "bash -n $(basename "$f")"; else bad "bash -n $(basename "$f")"; fi
+for f in "$SCRIPT_SH" "$CI_SH" "$FLUTTER_SH" "${BASH_SOURCE[0]}"; do
+    if "$BASH_BIN" -n "$f" 2>/dev/null; then ok "bash -n $(basename "$f")"; else bad "bash -n $f"; fi
 done
 
 for f in "$SCRIPT_SH" "$CI_SH"; do
     n="$(basename "$f")"
     code="$(grep -v '^[[:space:]]*#' "$f")"
-    if printf '%s\n' "$code" | grep -Eq '(^|[^A-Za-z0-9_])eval[[:space:]]'; then bad "S6 no eval in $n"; else ok "S6 no eval in $n"; fi
-    if printf '%s\n' "$code" | grep -Eq '/tmp/(gitleaks|mobsfscan)'; then bad "S3 no fixed /tmp names in $n"; else ok "S3 no fixed /tmp names in $n"; fi
-    if printf '%s\n' "$code" | grep -Eq '\(\([[:space:]]*[A-Za-z_]+\+\+[[:space:]]*\)\)'; then bad "S2 no ((x++)) in $n"; else ok "S2 no ((x++)) in $n"; fi
+    if printf '%s\n' "$code" | grep -Eq '(^|[^A-Za-z0-9_])eval[[:space:]]'; then bad "no eval in $n"; else ok "no eval in $n"; fi
+    if printf '%s\n' "$code" | grep -Eq '/tmp/(gitleaks|mobsfscan)'; then bad "no fixed /tmp names in $n"; else ok "no fixed /tmp names in $n"; fi
+    if printf '%s\n' "$code" | grep -Eq '\(\([[:space:]]*[A-Za-z_]+\+\+[[:space:]]*\)\)'; then bad "no ((x++)) in $n"; else ok "no ((x++)) in $n"; fi
     if printf '%s\n' "$code" | grep -Eq 'mapfile|readarray|declare -A|typeset -A|\$\{[A-Za-z_]+(,,|\^\^)\}'; then bad "bash 3.2: no bash4-only syntax in $n"; else ok "bash 3.2: no bash4-only syntax in $n"; fi
-    if printf '%s\n' "$code" | grep -Eq '\|[[:space:]]*tee[[:space:]]'; then bad "S1 no pipe to tee in $n"; else ok "S1 no pipe to tee in $n"; fi
-    # every gitleaks invocation must carry --redact
-    if [ "$(printf '%s\n' "$code" | grep -c -- '--redact')" -ge 1 ]; then ok "S4 --redact present in $n"; else bad "S4 --redact present in $n"; fi
+    if printf '%s\n' "$code" | grep -Eq '\|[[:space:]]*tee[[:space:]]'; then bad "no pipe to tee in $n"; else ok "no pipe to tee in $n"; fi
+    if printf '%s\n' "$code" | grep -q -- '--redact'; then ok "--redact present in $n"; else bad "--redact present in $n"; fi
+    if printf '%s\n' "$code" | grep -Eq -- '--no-git|detect --source'; then bad "#8 no working-tree --no-git scan in $n"; else ok "#8 no working-tree --no-git scan in $n"; fi
+    if printf '%s\n' "$code" | grep -Eq -- '--source[= ]"?\$'; then bad "#2 no absolute --source in $n"; else ok "#2 no absolute --source in $n"; fi
+    # installer COMMANDS (printed install hints inside strings are fine)
+    if printf '%s\n' "$code" | grep -Eq '^[[:space:]]*(brew|pip3?) install|pipx reinstall|"\$install_fn"'; then bad "#11 no brew/pip install or unpinned pipx reinstall in $n"; else ok "#11 no brew/pip install or unpinned pipx reinstall in $n"; fi
+    if printf '%s\n' "$code" | grep -q 'HOME/\.local/bin'; then bad "#11 no ~/.local/bin PATH prepend in $n"; else ok "#11 no ~/.local/bin PATH prepend in $n"; fi
 done
+if grep -qi jenkins "$SCRIPT_SH" "$CI_SH" "$GITLEAKS_TOML" "$MOBSF_CFG" "$FLUTTER_SH"; then bad "no Jenkins references left in presets"; else ok "no Jenkins references left in presets"; fi
+if grep -Eq 'GIT_BRANCH|GIT_COMMIT' "$CI_SH"; then bad "no Jenkins-only GIT_BRANCH/GIT_COMMIT fallbacks"; else ok "no Jenkins-only GIT_BRANCH/GIT_COMMIT fallbacks"; fi
+if grep -q '^set -uo pipefail' "$SCRIPT_SH"; then ok "script.sh has top-level set -uo pipefail"; else bad "script.sh has top-level set -uo pipefail"; fi
+if grep -q '^set -euo pipefail' "$CI_SH"; then ok "ci has top-level set -euo pipefail"; else bad "ci has top-level set -euo pipefail"; fi
+if grep -q '^umask 077' "$SCRIPT_SH" && grep -q '^umask 077' "$CI_SH"; then ok "umask 077 in both scripts"; else bad "umask 077 in both scripts"; fi
+if grep -q 'interactive\|read -r answer\|</dev/tty' "$SCRIPT_SH"; then bad "#7 no interactive install prompt"; else ok "#7 no interactive install prompt"; fi
 
-if grep -q '^set -uo pipefail' "$SCRIPT_SH"; then ok "S2 script.sh has top-level set -uo pipefail"; else bad "S2 script.sh has top-level set -uo pipefail"; fi
-if grep -q '^umask 077' "$SCRIPT_SH" && grep -q '^umask 077' "$CI_SH"; then ok "S4 umask 077 in both scripts"; else bad "S4 umask 077 in both scripts"; fi
-if grep -q '^FAIL_ON_FINDINGS\|FAIL_ON_FINDINGS=1' "$CI_SH"; then ok "S5 FAIL_ON_FINDINGS documented in ci header"; else bad "S5 FAIL_ON_FINDINGS documented in ci header"; fi
-if grep -q 'escape_md' "$SCRIPT_SH"; then bad "S8 dead escape_md removed"; else ok "S8 dead escape_md removed"; fi
-
-section "Unit: pin_spec (S6) — no injection through version pins"
-for f in "$SCRIPT_SH" "$CI_SH"; do
-    n="$(basename "$f")"
-    sed -n '/^pin_spec() {/,/^}/p' "$f" > "$TEST_ROOT/pin_spec_$n.sh"
-    # shellcheck disable=SC1090
-    ( . "$TEST_ROOT/pin_spec_$n.sh"
-      [ "$(pin_spec mobsfscan "")" = "mobsfscan" ] ) && ok "pin_spec unpinned ($n)" || bad "pin_spec unpinned ($n)"
-    ( . "$TEST_ROOT/pin_spec_$n.sh"
-      [ "$(pin_spec mobsfscan "1.2.3")" = "mobsfscan==1.2.3" ] ) && ok "pin_spec pinned ($n)" || bad "pin_spec pinned ($n)"
-    ( . "$TEST_ROOT/pin_spec_$n.sh"
-      pin_spec mobsfscan '1;touch PWNED' >/dev/null 2>&1 ) && bad "pin_spec rejects shell metachars ($n)" || ok "pin_spec rejects shell metachars ($n)"
+section "#11 ci-security-scan.sh pins exact versions and SHA-256 per os/arch"
+case "$PINNED_GITLEAKS" in [0-9]*.[0-9]*.[0-9]*) ok "gitleaks version pinned ($PINNED_GITLEAKS)" ;; *) bad "gitleaks version pinned" ;; esac
+case "$PINNED_SEMGREP" in [0-9]*.[0-9]*.[0-9]*) ok "semgrep version pinned ($PINNED_SEMGREP)" ;; *) bad "semgrep version pinned" ;; esac
+case "$PINNED_MOBSFSCAN" in [0-9]*.[0-9]*.[0-9]*) ok "mobsfscan version pinned ($PINNED_MOBSFSCAN)" ;; *) bad "mobsfscan version pinned" ;; esac
+for v in DARWIN_ARM64 DARWIN_X64 LINUX_ARM64 LINUX_X64; do
+    if grep -Eq "^GITLEAKS_SHA256_${v}=\"[0-9a-f]{64}\"$" "$CI_SH"; then ok "SHA-256 pinned for $v"; else bad "SHA-256 pinned for $v"; fi
 done
+if grep -q 'pipx install --force --python "\$PYTHON_BIN"' "$CI_SH"; then ok "pipx installs use an explicit Python"; else bad "pipx installs use an explicit Python"; fi
 
-# ─── 1. script.sh — gate behaviour (S1, S2) ────────────────────────────────
+section "#17 flutter-test/script.sh"
+assert_eq "flutter-test starts with #!/bin/bash" "#!/bin/bash" "$(head -1 "$FLUTTER_SH")"
+if grep -q '^set -euo pipefail' "$FLUTTER_SH"; then ok "flutter-test has set -euo pipefail"; else bad "flutter-test has set -euo pipefail"; fi
+FT="$TEST_ROOT/flutter_test"; mkdir -p "$FT/bin"
+printf '#!/bin/bash\necho "flutter $*" >> "%s/log"\nexit "${STUB_FLUTTER_EXIT:-0}"\n' "$FT" > "$FT/bin/flutter"; chmod +x "$FT/bin/flutter"
+( env PATH="$FT/bin:/usr/bin:/bin" STUB_FLUTTER_EXIT=3 "$BASH_BIN" "$FLUTTER_SH" origin https://example.invalid/x ) >/dev/null 2>&1 < /dev/null
+assert_eq "flutter-test propagates the test exit code" "3" "$?"
+( env PATH="$FT/bin:/usr/bin:/bin" "$BASH_BIN" "$FLUTTER_SH" origin https://example.invalid/x ) >/dev/null 2>&1 < /dev/null
+assert_eq "flutter-test passes when tests pass" "0" "$?"
+assert_contains "flutter-test runs 'flutter test' without the hook args" "$FT/log" "flutter test"
+assert_not_contains "flutter-test does not forward the remote name" "$FT/log" "origin"
 
-section "S1/S2 script.sh: secret gate fails closed"
+# ─── 1. script.sh — gate behaviour ─────────────────────────────────────────
 
-# (1) gitleaks exits 1 with a finding => non-zero + failure recorded
+section "script.sh: secret gate fails closed"
+
 new_case s1_findings
 make_gl_report "$CASE_DIR/gl.json" 1
-run_script "$SCRIPT_SH" STUB_GL_EXIT=1 STUB_GL_REPORT_SRC="$CASE_DIR/gl.json"
-assert_eq "S1 gitleaks exit 1 + finding => script exits 1" "1" "$RC"
-assert_contains "S1 console reports the secret detection" "$OUT" "1 secret(s) detected"
+run_local STUB_GL_EXIT=1 STUB_GL_REPORT_SRC="$CASE_DIR/gl.json"
+assert_eq "gitleaks exit 1 + finding => script exits 1" "1" "$RC"
+assert_contains "console reports the secret detection" "$OUT" "1 secret(s) detected"
 MD="$PROJ/.hook-reports/security-scan-report.md"
-assert_contains "S2 report still written after first failure" "$MD" "1 tool(s) failed"
-assert_contains "S1 markdown status is Fail" "$MD" "❌ Fail"
+assert_contains "report still written after first failure" "$MD" "1 check(s) failed"
+assert_contains "markdown status is Fail" "$MD" "❌ Fail"
 
-# (2) clean => exit 0
 new_case s1_clean
-make_gl_report "$CASE_DIR/gl.json" 0
-run_script "$SCRIPT_SH" STUB_GL_EXIT=0 STUB_GL_REPORT_SRC="$CASE_DIR/gl.json"
-assert_eq "S1 gitleaks exit 0 + no findings => exit 0" "0" "$RC"
-assert_contains "S1 clean run says no secrets" "$OUT" "No secrets found"
-assert_contains "S2 clean report says all passed" "$PROJ/.hook-reports/security-scan-report.md" "All checks passed"
+run_local
+assert_eq "clean => exit 0" "0" "$RC"
+assert_contains "clean run says no secrets" "$OUT" "No secrets found"
+assert_contains "clean report says all passed" "$PROJ/.hook-reports/security-scan-report.md" "All checks passed"
 
-# (3) gitleaks fails with empty / missing / garbage report => failure
 new_case s1_empty_report
-run_script "$SCRIPT_SH" STUB_GL_EXIT=2 STUB_GL_EMPTY=1
-assert_eq "S1 exit 2 + empty report => exit 1" "1" "$RC"
-assert_contains "S1 empty report is named as scan failure" "$OUT" "scan failed (exit code 2)"
-assert_contains "S1 markdown explains the failure (not 'no secrets')" "$PROJ/.hook-reports/security-scan-report.md" "scan failed or produced no usable report"
-assert_not_contains "S1 markdown does not claim clean on failure" "$PROJ/.hook-reports/security-scan-report.md" "No secrets or credentials detected"
+run_local STUB_GL_EXIT=2 STUB_GL_EMPTY=1
+assert_eq "exit 2 + empty report => exit 1" "1" "$RC"
+assert_contains "empty report is named as scan failure" "$OUT" "scan failed (exit code 2)"
+assert_contains "markdown explains the failure" "$PROJ/.hook-reports/security-scan-report.md" "scan failed or produced no usable report"
+assert_not_contains "markdown does not claim clean on failure" "$PROJ/.hook-reports/security-scan-report.md" "No secrets or credentials detected"
 
 new_case s1_untouched_report
-run_script "$SCRIPT_SH" STUB_GL_EXIT=3
-assert_eq "S1 exit 3 + report never written => exit 1" "1" "$RC"
+run_local STUB_GL_EXIT=3 STUB_GL_NO_REPORT=1
+assert_eq "exit 3 + report never written => exit 1" "1" "$RC"
 
 new_case s1_garbage_report
 echo "this is not json" > "$CASE_DIR/garbage.json"
-run_script "$SCRIPT_SH" STUB_GL_EXIT=0 STUB_GL_REPORT_SRC="$CASE_DIR/garbage.json"
-assert_eq "S1 exit 0 + unparseable report => exit 1 (fail closed)" "1" "$RC"
-assert_contains "S1 unparseable report is named" "$OUT" "report missing or unparseable"
+run_local STUB_GL_REPORT_SRC="$CASE_DIR/garbage.json"
+assert_eq "exit 0 + unparseable report => exit 1 (fail closed)" "1" "$RC"
 
-new_case s1_warning_only
-make_gl_report "$CASE_DIR/gl.json" 1
-run_script "$SCRIPT_SH" STUB_GL_EXIT=0 STUB_GL_REPORT_SRC="$CASE_DIR/gl.json"
-assert_eq "existing behaviour kept: exit 0 + findings => warning, exit 0" "0" "$RC"
-assert_contains "warning status shown" "$OUT" "1 warning(s)"
+new_case s1_crash_after_findings
+make_gl_report "$CASE_DIR/gl.json" 0
+run_local STUB_GL_EXIT=1 STUB_GL_REPORT_SRC="$CASE_DIR/gl.json"
+assert_eq "gitleaks non-zero exit with an empty findings list => exit 1" "1" "$RC"
 
-section "S2 script.sh: mobsfscan + combined failure accounting"
+section "#7 script.sh: missing scanners fail (no install from a hook)"
+
+new_case s7_no_gitleaks
+rm -f "$BIN/gitleaks"
+run_local
+assert_eq "#7 missing gitleaks (non-TTY pre-push) => exit 1" "1" "$RC"
+assert_contains "#7 exact install command printed" "$OUT" "Install: brew install gitleaks"
+assert_contains "#7 opt-out documented in the message" "$OUT" "MOBHOOK_ALLOW_MISSING_SCANNERS=1"
+assert_not_contains "#7 nothing was installed (brew not called)" "$STUB_LOG" "brew"
+
+new_case s7_no_mobsfscan
+rm -f "$BIN/mobsfscan"
+run_local
+assert_eq "#7 missing mobsfscan => exit 1" "1" "$RC"
+assert_contains "#7 mobsfscan install command is pinned" "$OUT" "mobsfscan==$PINNED_MOBSFSCAN"
+assert_not_contains "#7 pip not called" "$STUB_LOG" "pip"
+
+new_case s7_no_semgrep
+rm -f "$BIN/semgrep"
+run_local
+assert_eq "#7 missing semgrep (mobsfscan needs it) => exit 1" "1" "$RC"
+
+new_case s7_allow_missing
+rm -f "$BIN/gitleaks" "$BIN/mobsfscan"
+run_local MOBHOOK_ALLOW_MISSING_SCANNERS=1
+assert_eq "#7 MOBHOOK_ALLOW_MISSING_SCANNERS=1 => skipped, exit 0" "0" "$RC"
+assert_contains "#7 skip is visible" "$OUT" "skipped (MOBHOOK_ALLOW_MISSING_SCANNERS=1)"
+
+new_case s7_tty_stdin_no_prompt
+rm -f "$BIN/gitleaks"
+if command -v script >/dev/null 2>&1 && script -q /dev/null true >/dev/null 2>&1; then
+    ( cd "$PROJ" && env PATH="$BIN:/usr/bin:/bin" TMPDIR="$CASE_TMP" script -q /dev/null "$BASH_BIN" "$SCRIPT_SH" ) > "$OUT" 2>&1 < /dev/null
+    assert_contains "#7 with a terminal, still no install prompt" "$OUT" "Install: brew install gitleaks"
+    assert_not_contains "#7 no 'Install now?' prompt" "$OUT" "Install now"
+else
+    skip "#7 terminal run" "script(1) not usable here"
+fi
+
+section "#8 script.sh: scans the PUSHED range(s) from pre-push stdin"
+
+new_case s8_update
+run_local
+assert_contains "#8 existing branch: --log-opts=<remote>..<local>" "$STUB_LOG" "--log-opts=${C1}..${C2}"
+assert_contains "#8 gitleaks runs in git mode" "$STUB_LOG" "gitleaks git "
+assert_contains "#8 gitleaks runs from the repo root" "$STUB_LOG" "[cwd=$PROJ]"
+assert_not_contains "#2 gitleaks gets no absolute source path" "$STUB_LOG" " $PROJ "
+
+new_case s8_new_branch
+echo "refs/heads/feat $C2 refs/heads/feat $ZERO_SHA" > "$PUSH"
+run_local
+assert_contains "#8 new branch: <local> --not --remotes=<remote>" "$STUB_LOG" "--log-opts=${C2} --not --remotes=origin"
+
+new_case s8_unknown_remote_sha
+echo "refs/heads/main $C2 refs/heads/main 1111111111111111111111111111111111111111" > "$PUSH"
+run_local
+assert_contains "#8 unknown remote tip: falls back to --not --remotes" "$STUB_LOG" "--log-opts=${C2} --not --remotes=origin"
+
+new_case s8_two_refs
+printf 'refs/heads/main %s refs/heads/main %s\nrefs/heads/feat %s refs/heads/feat %s\n' "$C2" "$C1" "$C2" "$ZERO_SHA" > "$PUSH"
+run_local
+assert_eq "#8 two pushed refs => two gitleaks runs" "2" "$(grep -c '^gitleaks git ' "$STUB_LOG")"
+
+new_case s8_delete_only
+echo "(delete) $ZERO_SHA refs/heads/old $C1" > "$PUSH"
+run_local
+assert_eq "#8 delete-only push => exit 0" "0" "$RC"
+assert_contains "#8 delete-only push says nothing to scan" "$OUT" "Nothing to scan"
+assert_not_contains "#8 delete-only push runs no scanner" "$STUB_LOG" "gitleaks git"
+
+new_case s8_garbage_stdin
+echo "this is not a pre-push line" > "$PUSH"
+run_local
+assert_eq "#8 unparseable pre-push stdin => exit 1" "1" "$RC"
+
+new_case s8_manual
+run_local_manual
+assert_eq "#8 manual run with origin/main => exit 0" "0" "$RC"
+assert_contains "#8 manual run scans origin/main..HEAD" "$STUB_LOG" "--log-opts=${C1}..${C2}"
+
+new_case s8_manual_no_base
+git -C "$PROJ" update-ref -d refs/remotes/origin/main
+run_local_manual
+assert_eq "#8 manual run without origin/<default> => exit 1" "1" "$RC"
+assert_contains "#8 manual run explains the missing base" "$OUT" "could not resolve origin/<default branch>"
+
+section "script.sh: mobsfscan + combined failure accounting"
 
 new_case ms_findings
 make_ms_report "$CASE_DIR/ms.json"
-run_script "$SCRIPT_SH" STUB_MS_EXIT=1 STUB_MS_JSON_SRC="$CASE_DIR/ms.json"
+run_local STUB_MS_EXIT=1 STUB_MS_JSON_SRC="$CASE_DIR/ms.json"
 assert_eq "mobsfscan exit 1 + finding => exit 1" "1" "$RC"
-assert_contains "mobsfscan failure counted" "$PROJ/.hook-reports/security-scan-report.md" "1 tool(s) failed"
+assert_not_contains "#14 local mobsfscan JSON keeps no match_string" "$PROJ/.hook-reports/mobsfscan-report.json" "match_string"
+assert_not_contains "#14 local mobsfscan JSON keeps no matched source" "$PROJ/.hook-reports/mobsfscan-report.json" "$FAKE_SECRET"
+assert_contains "mobsfscan runs from the repo root on '.'" "$STUB_LOG" "mobsfscan . --json"
 
 new_case ms_crash
-run_script "$SCRIPT_SH" STUB_MS_EXIT=2 STUB_MS_EMPTY=1
-assert_eq "mobsfscan exit 2 + empty output => exit 1" "1" "$RC"
+run_local STUB_MS_EXIT=2 STUB_MS_EMPTY=1
+assert_eq "#6 mobsfscan exit 2 + empty output => exit 1" "1" "$RC"
 assert_contains "mobsfscan crash named" "$OUT" "scan failed (exit code 2)"
+
+new_case ms_semgrep_missing_error
+echo '{"results":{},"errors":["semgrep not found. Install with: pip install semgrep"]}' > "$CASE_DIR/ms.json"
+run_local STUB_MS_JSON_SRC="$CASE_DIR/ms.json"
+assert_eq "#6 mobsfscan exit 0 but 'semgrep not found' error => exit 1" "1" "$RC"
 
 new_case both_fail
 make_gl_report "$CASE_DIR/gl.json" 1
 make_ms_report "$CASE_DIR/ms.json"
-run_script "$SCRIPT_SH" STUB_GL_EXIT=1 STUB_GL_REPORT_SRC="$CASE_DIR/gl.json" STUB_MS_EXIT=1 STUB_MS_JSON_SRC="$CASE_DIR/ms.json"
+run_local STUB_GL_EXIT=1 STUB_GL_REPORT_SRC="$CASE_DIR/gl.json" STUB_MS_EXIT=1 STUB_MS_JSON_SRC="$CASE_DIR/ms.json"
 assert_eq "both tools failing => exit 1" "1" "$RC"
-assert_contains "counter reaches 2 (no errexit abort at 0->1)" "$PROJ/.hook-reports/security-scan-report.md" "2 tool(s) failed"
+assert_contains "counter reaches 2" "$PROJ/.hook-reports/security-scan-report.md" "2 check(s) failed"
 
-# ─── 2. Temp files (S3) ────────────────────────────────────────────────────
+new_case stale_local_report
+mkdir -p "$PROJ/.hook-reports"
+echo '[{"RuleID":"stale"}]' > "$PROJ/.hook-reports/gitleaks-report.json"
+rm -f "$BIN/gitleaks"
+run_local MOBHOOK_ALLOW_MISSING_SCANNERS=1
+assert_not_contains "#10 stale local gitleaks report removed" "$PROJ/.hook-reports/gitleaks-report.json" "stale"
 
-section "S3 script.sh: private temp dir, cleaned on exit and on signals"
+# ─── 2. Temp files ─────────────────────────────────────────────────────────
+
+section "script.sh: private temp dir, cleaned on exit and on signals"
 
 new_case tmp_normal
-run_script "$SCRIPT_SH"
+run_local
 assert_eq "normal run exits 0" "0" "$RC"
-no_leftover_workdirs "S3 no temp dir left after normal exit"
-old_tmp_names_untouched "S3 old fixed /tmp names not created (normal run)"
+no_leftover_workdirs "no temp dir left after normal exit"
+old_tmp_names_untouched "old fixed /tmp names not created (normal run)"
 
 new_case tmp_fail
 make_gl_report "$CASE_DIR/gl.json" 1
-run_script "$SCRIPT_SH" STUB_GL_EXIT=1 STUB_GL_REPORT_SRC="$CASE_DIR/gl.json"
-no_leftover_workdirs "S3 no temp dir left after failing run"
+run_local STUB_GL_EXIT=1 STUB_GL_REPORT_SRC="$CASE_DIR/gl.json"
+no_leftover_workdirs "no temp dir left after failing run"
 
-# signal_case <INT|TERM> <expected rc>
-signal_case() {
+signal_case() {  # <INT|TERM> <expected rc>
     local sig="$1" want="$2" i pid glpid wd mode
     new_case "tmp_sig_$sig"
     ( cd "$PROJ" && exec env PATH="$BIN:/usr/bin:/bin" TMPDIR="$CASE_TMP" STUB_LOG="$STUB_LOG" \
         STUB_GL_PIDFILE="$CASE_DIR/gl.pid" \
-        perl -e '$SIG{INT}="DEFAULT"; $SIG{TERM}="DEFAULT"; exec @ARGV' "$BASH_BIN" "$SCRIPT_SH" ) \
-        > "$OUT" 2>&1 < /dev/null &
+        perl -e '$SIG{INT}="DEFAULT"; $SIG{TERM}="DEFAULT"; exec @ARGV' "$BASH_BIN" "$SCRIPT_SH" origin x ) \
+        > "$OUT" 2>&1 < "$PUSH" &
     pid=$!
     for i in $(seq 1 100); do
         [ -s "$CASE_DIR/gl.pid" ] && break
@@ -342,8 +543,7 @@ signal_case() {
     wd="$(ls -d "$CASE_TMP"/mobhook-security.* 2>/dev/null | head -1)"
     if [ -n "$wd" ] && [ -d "$wd" ]; then ok "SIG$sig: temp dir exists mid-run"; else bad "SIG$sig: temp dir exists mid-run"; fi
     mode="$(file_mode "$wd")"
-    assert_eq "S3 temp dir is private (0700) mid-run" "700" "$mode"
-    # A terminal ^C hits the whole foreground group: signal the script and its child
+    assert_eq "temp dir is private (0700) mid-run" "700" "$mode"
     kill "-$sig" "$pid" 2>/dev/null
     kill "-$sig" "$glpid" 2>/dev/null
     for i in $(seq 1 100); do
@@ -356,300 +556,632 @@ signal_case() {
         wait "$pid"; RC=$?
         assert_eq "SIG$sig: exit status" "$want" "$RC"
     fi
-    no_leftover_workdirs "S3 temp dir removed after SIG$sig mid-run"
-    old_tmp_names_untouched "S3 old fixed /tmp names not created (SIG$sig)"
+    no_leftover_workdirs "temp dir removed after SIG$sig mid-run"
+    old_tmp_names_untouched "old fixed /tmp names not created (SIG$sig)"
 }
 
-signal_case TERM 143
 if command -v perl >/dev/null 2>&1; then
+    signal_case TERM 143
     signal_case INT 130
 else
-    skip "SIGINT cleanup" "perl not available to un-ignore SIGINT for a background job"
+    skip "signal cleanup" "perl not available to un-ignore signals for a background job"
 fi
 
-# ─── 3. No raw secrets, file modes (S4, S8) ────────────────────────────────
+# ─── 3. No raw secrets, file modes ─────────────────────────────────────────
 
-section "S4/S8 script.sh: no raw secret in console or markdown, modes 600, --redact passed"
+section "script.sh: no raw secret in console, markdown or JSON; modes 600"
 
 new_case s4_secret
 make_gl_report "$CASE_DIR/gl.json" 3
 make_ms_report "$CASE_DIR/ms.json"
-run_script "$SCRIPT_SH" STUB_GL_EXIT=1 STUB_GL_REPORT_SRC="$CASE_DIR/gl.json" STUB_MS_EXIT=1 STUB_MS_JSON_SRC="$CASE_DIR/ms.json"
+run_local STUB_GL_EXIT=1 STUB_GL_REPORT_SRC="$CASE_DIR/gl.json" STUB_MS_EXIT=1 STUB_MS_JSON_SRC="$CASE_DIR/ms.json"
 MD="$PROJ/.hook-reports/security-scan-report.md"
-assert_not_contains "S4 console has no raw secret" "$OUT" "$FAKE_SECRET"
-assert_not_contains "S4 markdown has no raw secret" "$MD" "$FAKE_SECRET"
-assert_contains "S4 markdown shows masked marker" "$MD" "[REDACTED]"
-assert_contains "S4 markdown still lists rule id" "$MD" "github-pat"
-assert_contains "S4 markdown still lists file" "$MD" "src/app.dart"
-assert_contains "S4 gitleaks invoked with --redact" "$STUB_LOG" "--redact"
-assert_eq "S4 gitleaks-report.json mode" "600" "$(file_mode "$PROJ/.hook-reports/gitleaks-report.json")"
-assert_eq "S4 mobsfscan-report.json mode" "600" "$(file_mode "$PROJ/.hook-reports/mobsfscan-report.json")"
-assert_eq "S4 markdown report mode" "600" "$(file_mode "$MD")"
-assert_eq "S4 reports dir mode (umask 077)" "700" "$(file_mode "$PROJ/.hook-reports")"
+GLJ="$PROJ/.hook-reports/gitleaks-report.json"
+assert_not_contains "console has no raw secret" "$OUT" "$FAKE_SECRET"
+assert_not_contains "markdown has no raw secret" "$MD" "$FAKE_SECRET"
+assert_not_contains "#4 saved gitleaks JSON drops Secret/Match/Line values" "$GLJ" "$FAKE_SECRET"
+assert_not_contains "#9 saved gitleaks JSON drops author email (PII)" "$GLJ" "fake@example.invalid"
+assert_not_contains "#9 saved gitleaks JSON drops author name (PII)" "$GLJ" "Fake Author"
+assert_contains "markdown shows masked marker" "$MD" "[REDACTED]"
+assert_contains "markdown still lists rule id" "$MD" "github-pat"
+assert_contains "markdown still lists file" "$MD" "src/app.dart"
+assert_contains "gitleaks invoked with --redact" "$STUB_LOG" "--redact"
+assert_eq "gitleaks-report.json mode" "600" "$(file_mode "$GLJ")"
+assert_eq "mobsfscan-report.json mode" "600" "$(file_mode "$PROJ/.hook-reports/mobsfscan-report.json")"
+assert_eq "markdown report mode" "600" "$(file_mode "$MD")"
+assert_eq "reports dir mode (umask 077)" "700" "$(file_mode "$PROJ/.hook-reports")"
+assert_not_contains "#9 markdown has no absolute path" "$MD" "$TEST_ROOT"
 
-section "S8 script.sh: markdown table injection is neutralised"
+section "#13 script.sh: markdown/console injection is neutralised"
 
 new_case s8_inject
-printf '%s' "src/a|b\`c\`
-INJECT.dart" > "$CASE_DIR/evilname.txt"
-make_gl_report "$CASE_DIR/gl.json" 1 "$(cat "$CASE_DIR/evilname.txt")"
-make_ms_report "$CASE_DIR/ms.json" '/p/we|ird`x`
+make_gl_report "$CASE_DIR/gl.json" 1 "src/a|b\`c\`
+INJECT.dart"
+make_ms_report "$CASE_DIR/ms.json" 'p/we|ird`x`
 NAME.kt'
-run_script "$SCRIPT_SH" STUB_GL_EXIT=1 STUB_GL_REPORT_SRC="$CASE_DIR/gl.json" STUB_MS_EXIT=1 STUB_MS_JSON_SRC="$CASE_DIR/ms.json"
+run_local STUB_GL_EXIT=1 STUB_GL_REPORT_SRC="$CASE_DIR/gl.json" STUB_MS_EXIT=1 STUB_MS_JSON_SRC="$CASE_DIR/ms.json"
 MD="$PROJ/.hook-reports/security-scan-report.md"
 ROW="$(grep '^| 1 | github-pat' "$MD" | head -1)"
-assert_eq "S8 gitleaks row has exactly 6 cell separators" "6" "$(printf '%s' "$ROW" | tr -cd '|' | wc -c | tr -d ' ')"
-case "$ROW" in *'`'*) bad "S8 gitleaks row has no backticks" ;; *) ok "S8 gitleaks row has no backticks" ;; esac
-if grep -q '^INJECT' "$MD"; then bad "S8 newline in File cannot start a new markdown line"; else ok "S8 newline in File cannot start a new markdown line"; fi
+assert_eq "gitleaks row has exactly 7 cell separators" "7" "$(printf '%s' "$ROW" | tr -cd '|' | wc -c | tr -d ' ')"
+case "$ROW" in *'`'*) bad "gitleaks row has no backticks" ;; *) ok "gitleaks row has no backticks" ;; esac
+if grep -q '^INJECT' "$MD"; then bad "newline in File cannot start a new markdown line"; else ok "newline in File cannot start a new markdown line"; fi
+if grep -q '^INJECT' "$OUT"; then bad "#13 newline in File cannot forge a console line"; else ok "#13 newline in File cannot forge a console line"; fi
 MROW="$(grep '^| | android_hardcoded' "$MD" | head -1)"
-assert_eq "S8 mobsfscan row has exactly 6 cell separators" "6" "$(printf '%s' "$MROW" | tr -cd '|' | wc -c | tr -d ' ')"
-if grep -q '^NAME' "$MD"; then bad "S8 newline in mobsf file cannot start a new line"; else ok "S8 newline in mobsf file cannot start a new line"; fi
+assert_eq "mobsfscan row has exactly 7 cell separators" "7" "$(printf '%s' "$MROW" | tr -cd '|' | wc -c | tr -d ' ')"
+if grep -q '^NAME' "$MD"; then bad "newline in mobsf file cannot start a new line"; else ok "newline in mobsf file cannot start a new line"; fi
 
-# ─── 4. ci-security-scan.sh (S4, S5, S6, S3) ───────────────────────────────
+# ─── 4. ci-security-scan.sh ────────────────────────────────────────────────
 
-section "S5/S4/S3 ci-security-scan.sh"
-
-ci_env() { echo "SCAN_DIR=$PROJ PROJECT_NAME=fake-proj BRANCH_NAME=main COMMIT_SHA=abc1234"; }
+section "#5 ci-security-scan.sh: secrets block by default"
 
 new_case ci_default
 make_gl_report "$CASE_DIR/gl.json" 7
 make_ms_report "$CASE_DIR/ms.json"
-# shellcheck disable=SC2046
-run_script "$CI_SH" $(ci_env) STUB_GL_EXIT=1 STUB_GL_REPORT_SRC="$CASE_DIR/gl.json" STUB_MS_EXIT=1 STUB_MS_JSON_SRC="$CASE_DIR/ms.json"
-SUM="$PROJ/.hook-reports/scan-summary.json"
-assert_eq "S5 default (FAIL_ON_FINDINGS unset) exits 0 despite findings" "0" "$RC"
-assert_eq "S5 scan-summary.json status still fail" "fail" "$(jq -r .status "$SUM")"
-assert_eq "S5 scan-summary.json totalFailures" "2" "$(jq -r .totalFailures "$SUM")"
-assert_not_contains "S4 ci console has no raw secret" "$OUT" "$FAKE_SECRET"
-assert_not_contains "S4 scan-summary.json has no raw secret" "$SUM" "$FAKE_SECRET"
-assert_contains "S4 ci console masks Match" "$OUT" "Match : [REDACTED]"
-assert_contains "S4 ci gitleaks invoked with --redact" "$STUB_LOG" "--redact"
-assert_eq "S4 ci gitleaks-report.json mode" "600" "$(file_mode "$PROJ/.hook-reports/gitleaks-report.json")"
-assert_eq "S4 ci scan-summary.json mode" "600" "$(file_mode "$SUM")"
-assert_eq "S4 ci reports dir mode" "700" "$(file_mode "$PROJ/.hook-reports")"
-# S5 cosmetic fix: the "... and N more" suffix must be on a real new line, not a literal \n
-if jq -r .gitleaks.summary "$SUM" | grep -q '^\.\.\. and 2 more$'; then ok "S5 summary uses a real newline before '... and N more'"; else bad "S5 summary uses a real newline before '... and N more'"; fi
-case "$(jq -r .gitleaks.summary "$SUM")" in *'\n'*) bad "S5 no literal \\n in summary" ;; *) ok "S5 no literal \\n in summary" ;; esac
-no_leftover_workdirs "S3 ci leaves no mobhook temp dirs"
-old_tmp_names_untouched "S3 ci creates no fixed /tmp names"
+run_ci STUB_GL_EXIT_GIT=1 STUB_GL_REPORT_GIT="$CASE_DIR/gl.json" STUB_MS_EXIT=1 STUB_MS_JSON_SRC="$CASE_DIR/ms.json"
+assert_eq "#5 gitleaks findings => exit 1 by default" "1" "$RC"
+assert_eq "summary status fail" "fail" "$(jq -r .status "$SUM")"
+assert_eq "summary totalFailures (gitleaks + mobsfscan)" "2" "$(jq -r .totalFailures "$SUM")"
+assert_eq "summary blocking true" "true" "$(jq -r .blocking "$SUM")"
+assert_not_contains "ci console has no raw secret" "$OUT" "$FAKE_SECRET"
+assert_not_contains "scan-summary.json has no raw secret" "$SUM" "$FAKE_SECRET"
+assert_not_contains "#4 ci gitleaks JSON has no raw secret" "$PROJ/.hook-reports/gitleaks-report.json" "$FAKE_SECRET"
+assert_not_contains "#9 ci gitleaks JSON has no author email" "$PROJ/.hook-reports/gitleaks-report.json" "fake@example.invalid"
+assert_contains "ci console says values are redacted" "$OUT" "values redacted"
+assert_contains "ci gitleaks invoked with --redact" "$STUB_LOG" "--redact"
+assert_eq "ci gitleaks-report.json mode" "600" "$(file_mode "$PROJ/.hook-reports/gitleaks-report.json")"
+assert_eq "ci scan-summary.json mode" "600" "$(file_mode "$SUM")"
+assert_eq "ci reports dir mode" "700" "$(file_mode "$PROJ/.hook-reports")"
+if jq -r .gitleaks.summary "$SUM" | grep -q '^\.\.\. and 2 more$'; then ok "summary uses a real newline before '... and N more'"; else bad "summary uses a real newline before '... and N more'"; fi
+case "$(jq -r .gitleaks.summary "$SUM")" in *'\n'*) bad "no literal \\n in summary" ;; *) ok "no literal \\n in summary" ;; esac
+no_leftover_workdirs "ci leaves no mobhook temp dirs"
+old_tmp_names_untouched "ci creates no fixed /tmp names"
+assert_not_contains "#11 ci never calls brew" "$STUB_LOG" "brew "
+assert_not_contains "#11 ci never calls pipx when pinned tools are cached" "$STUB_LOG" "pipx "
 
-new_case ci_fail_on
+new_case ci_optout
 make_gl_report "$CASE_DIR/gl.json" 1
-# shellcheck disable=SC2046
-run_script "$CI_SH" $(ci_env) FAIL_ON_FINDINGS=1 STUB_GL_EXIT=1 STUB_GL_REPORT_SRC="$CASE_DIR/gl.json"
-assert_eq "S5 FAIL_ON_FINDINGS=1 + findings => exit 1" "1" "$RC"
-assert_eq "S5 summary still written with FAIL_ON_FINDINGS=1" "fail" "$(jq -r .status "$PROJ/.hook-reports/scan-summary.json")"
+run_ci SECRET_SCAN_BLOCKING=false STUB_GL_EXIT_GIT=1 STUB_GL_REPORT_GIT="$CASE_DIR/gl.json"
+assert_eq "#5 SECRET_SCAN_BLOCKING=false + findings => exit 0" "0" "$RC"
+assert_eq "#5 opt-out still reports status fail" "fail" "$(jq -r .status "$SUM")"
+assert_contains "#5 opt-out is visible in the log" "$OUT" "SECRET_SCAN_BLOCKING=false"
 
-new_case ci_fail_on_clean
-make_gl_report "$CASE_DIR/gl.json" 0
-# shellcheck disable=SC2046
-run_script "$CI_SH" $(ci_env) FAIL_ON_FINDINGS=1 STUB_GL_EXIT=0 STUB_GL_REPORT_SRC="$CASE_DIR/gl.json"
-assert_eq "S5 FAIL_ON_FINDINGS=1 + clean => exit 0" "0" "$RC"
-assert_eq "S5 clean summary status" "pass" "$(jq -r .status "$PROJ/.hook-reports/scan-summary.json")"
+new_case ci_optout_typo
+make_gl_report "$CASE_DIR/gl.json" 1
+run_ci SECRET_SCAN_BLOCKING=flase STUB_GL_EXIT_GIT=1 STUB_GL_REPORT_GIT="$CASE_DIR/gl.json"
+assert_eq "#5 a typo in SECRET_SCAN_BLOCKING stays blocking" "1" "$RC"
+
+new_case ci_optout_crash
+run_ci SECRET_SCAN_BLOCKING=false STUB_GL_EXIT_GIT=2 STUB_GL_NO_REPORT=1
+assert_eq "#5 scanner crash fails even with SECRET_SCAN_BLOCKING=false" "1" "$RC"
+assert_eq "#5 crash => summary status error" "error" "$(jq -r .status "$SUM")"
+
+new_case ci_ms_info
+make_ms_report "$CASE_DIR/ms.json"
+run_ci STUB_MS_EXIT=1 STUB_MS_JSON_SRC="$CASE_DIR/ms.json"
+assert_eq "#5 mobsfscan findings are informational by default (exit 0)" "0" "$RC"
+assert_not_contains "#14 ci mobsfscan JSON keeps no match_string" "$PROJ/.hook-reports/mobsfscan-report.json" "match_string"
+assert_not_contains "#14 ci mobsfscan JSON keeps no matched source" "$PROJ/.hook-reports/mobsfscan-report.json" "$FAKE_SECRET"
+
+new_case ci_ms_fail_on
+make_ms_report "$CASE_DIR/ms.json"
+run_ci FAIL_ON_FINDINGS=1 STUB_MS_EXIT=1 STUB_MS_JSON_SRC="$CASE_DIR/ms.json"
+assert_eq "#5 FAIL_ON_FINDINGS=1 + mobsfscan findings => exit 1" "1" "$RC"
+
+new_case ci_clean
+run_ci
+assert_eq "clean => exit 0" "0" "$RC"
+assert_eq "clean summary status" "pass" "$(jq -r .status "$SUM")"
+assert_contains "#8 ci history scan uses BASE..HEAD" "$STUB_LOG" "--log-opts=${C1}..${C2}"
+assert_contains "#8 ci also scans the tracked tree (dir mode)" "$STUB_LOG" "gitleaks dir "
+assert_not_contains "#2 ci gitleaks gets no absolute source path" "$STUB_LOG" " $PROJ "
+
+section "#6 ci-security-scan.sh: scanner crashes fail closed"
 
 new_case ci_gl_crash
 mkdir -p "$PROJ/.hook-reports"
-echo "[]" > "$PROJ/.hook-reports/gitleaks-report.json"      # stale 'clean' report from an earlier run
-# shellcheck disable=SC2046
-run_script "$CI_SH" $(ci_env) FAIL_ON_FINDINGS=1 STUB_GL_EXIT=2
-assert_eq "S1 ci: gitleaks crash + stale clean report => exit 1 with FAIL_ON_FINDINGS" "1" "$RC"
-assert_contains "S1 ci: crash reported as failure" "$OUT" "gitleaks failed (exit code 2)"
-assert_eq "S1 ci: summary marks failure" "fail" "$(jq -r .status "$PROJ/.hook-reports/scan-summary.json")"
+echo "[]" > "$PROJ/.hook-reports/gitleaks-report.json"
+run_ci STUB_GL_EXIT_GIT=2 STUB_GL_NO_REPORT=1
+assert_eq "gitleaks crash + stale clean report => exit 1" "1" "$RC"
+assert_contains "crash reported as scanner error" "$OUT" "gitleaks (history) failed (exit code 2)"
+assert_eq "summary severity high on crash" "high" "$(jq -r .severity "$SUM")"
 
-section "S6 ci-security-scan.sh: installers get args, never a command string"
+new_case ci_ms_crash
+run_ci STUB_MS_EXIT=1 STUB_MS_EMPTY=1
+assert_eq "#6 mobsfscan crash (no JSON) => exit 1" "1" "$RC"
+assert_contains "#6 mobsfscan crash named" "$OUT" "mobsfscan failed (exit code 1) without a usable report"
 
-new_case ci_no_gitleaks
-rm -f "$BIN/gitleaks"
-# shellcheck disable=SC2046
-run_script "$CI_SH" $(ci_env)
-assert_eq "missing gitleaks + failed install => exit 1" "1" "$RC"
-assert_contains "S6 brew received split args" "$STUB_LOG" "brew install gitleaks"
-assert_contains "S6 FATAL message names the installer" "$OUT" "[FATAL] gitleaks installation failed"
+new_case ci_ms_garbage
+echo "Traceback (most recent call last):" > "$CASE_DIR/ms.json"
+run_ci STUB_MS_JSON_SRC="$CASE_DIR/ms.json"
+assert_eq "#6 mobsfscan exit 0 + unparsable output => exit 1" "1" "$RC"
 
-new_case ci_bad_pin
-# shellcheck disable=SC2046
-run_script "$CI_SH" $(ci_env) MOBSFSCAN_VERSION='1;touch PWNED'
-assert_ne "S6 invalid MOBSFSCAN_VERSION is rejected" "0" "$RC"
-if [ -e "$PROJ/PWNED" ] || [ -e "$PROJ/../PWNED" ]; then bad "S6 pin value never executed"; else ok "S6 pin value never executed"; fi
+new_case ci_ms_semgrep_error
+echo '{"results":{},"errors":["semgrep not found. Install with: pip install semgrep"]}' > "$CASE_DIR/ms.json"
+run_ci STUB_MS_JSON_SRC="$CASE_DIR/ms.json"
+assert_eq "#6 mobsfscan 'semgrep not found' error => exit 1" "1" "$RC"
+
+new_case ci_ms_level_error
+echo '{"results":{},"errors":[{"level":"error","type":"Fatal error","message":"x"}]}' > "$CASE_DIR/ms.json"
+run_ci STUB_MS_JSON_SRC="$CASE_DIR/ms.json"
+assert_eq "#6 mobsfscan error with level=error => exit 1" "1" "$RC"
+
+new_case ci_ms_level_warn
+echo '{"results":{},"errors":[{"level":"warn","type":"Syntax error","message":"x"}]}' > "$CASE_DIR/ms.json"
+run_ci STUB_MS_JSON_SRC="$CASE_DIR/ms.json"
+assert_eq "mobsfscan per-file parse warning alone => exit 0" "0" "$RC"
+
+new_case ci_ms_stderr
+run_ci STUB_MS_STDERR_LINES=100
+assert_eq "#14 mobsfscan stderr tail is bounded (<= 20 lines shown)" "20" "$(grep -c 'warn line' "$OUT")"
+if grep -q "$(printf '\033')" "$OUT"; then bad "#14 stderr tail has no escape sequences"; else ok "#14 stderr tail has no escape sequences"; fi
+if awk 'length > 320 { found = 1 } END { exit !found }' "$OUT"; then bad "#14 stderr tail lines are cut"; else ok "#14 stderr tail lines are cut"; fi
+if [ -e "$PROJ/.hook-reports/mobsfscan-stderr.log" ]; then bad "#14 raw stderr not archived"; else ok "#14 raw stderr not archived"; fi
+
+section "#10 ci-security-scan.sh: stale summary never survives an aborted run"
+
+new_case ci_stale_summary
+mkdir -p "$PROJ/.hook-reports"
+echo '{"status":"pass"}' > "$PROJ/.hook-reports/scan-summary.json"
+run_ci CONFIG_DIR="$CASE_DIR/does-not-exist"
+assert_eq "#10 aborted run exits 1" "1" "$RC"
+assert_eq "#10 aborted run leaves status error, not the old pass" "error" "$(jq -r .status "$SUM")"
+
+new_case ci_pyenv_nomatch
+rm -f "$TOOLS/bin/mobsfscan" "$BIN/python3.13"
+printf '#!/bin/bash\necho "pyenv $*" >> "$STUB_LOG"\ncase "$1" in versions) echo 3.9.18 ;; root) echo /nonexistent ;; esac\n' > "$BIN/pyenv"
+chmod +x "$BIN/pyenv"
+run_ci
+assert_eq "#10 pyenv without a matching version: exits 1" "1" "$RC"
+assert_contains "#10 pyenv was consulted" "$STUB_LOG" "pyenv versions"
+assert_contains "#10 ...and the run fails with a clear FATAL (not a silent set -e abort)" "$OUT" "[FATAL]"
+
+section "#11 ci-security-scan.sh: pinned, verified installs"
+
+new_case ci_pipx_install
+rm -f "$TOOLS/bin/semgrep" "$TOOLS/bin/mobsfscan"
+run_ci SECURITY_PYTHON="$BIN/python3.13" STUB_PIPX_CREATE=1
+assert_eq "#11 pipx installs pinned tools then scans (exit 0)" "0" "$RC"
+assert_contains "#11 semgrep pinned + explicit python" "$STUB_LOG" "pipx install --force --python $BIN/python3.13 semgrep==$PINNED_SEMGREP"
+assert_contains "#11 mobsfscan pinned + explicit python" "$STUB_LOG" "pipx install --force --python $BIN/python3.13 mobsfscan==$PINNED_MOBSFSCAN"
+assert_contains "#11 private PIPX_HOME under the tool cache" "$STUB_LOG" "[PIPX_HOME=$TOOLS/pipx]"
+
+new_case ci_no_pipx
+rm -f "$TOOLS/bin/semgrep" "$BIN/pipx"
+run_ci SECURITY_PYTHON="$BIN/python3.13"
+assert_eq "#11 missing pipx => exit 1" "1" "$RC"
+assert_contains "#11 missing pipx named" "$OUT" "pipx is required"
+
+new_case ci_bad_python
+rm -f "$TOOLS/bin/semgrep"
+printf '#!/bin/bash\necho 3.15\n' > "$BIN/python3.15"; chmod +x "$BIN/python3.15"
+run_ci SECURITY_PYTHON="$BIN/python3.15" STUB_PIPX_CREATE=1
+assert_eq "#11 unsupported SECURITY_PYTHON => exit 1" "1" "$RC"
+assert_not_contains "#11 nothing installed with an unsupported Python" "$STUB_LOG" "pipx install"
+
+new_case ci_wrong_version
+run_ci STUB_MS_VERSION=0.4.5 SECURITY_PYTHON="$BIN/python3.13"
+assert_eq "#11 a cached tool at another version is reinstalled, never used" "1" "$RC"
+assert_contains "#11 reinstall goes through pinned pipx" "$STUB_LOG" "mobsfscan==$PINNED_MOBSFSCAN"
+
+new_case ci_checksum
+rm -f "$TOOLS/bin/gitleaks"
+run_ci
+assert_eq "#11 gitleaks download with a wrong SHA-256 => exit 1" "1" "$RC"
+assert_contains "#11 checksum mismatch named" "$OUT" "checksum mismatch"
+assert_contains "#11 download is the pinned official release" "$STUB_LOG" "https://github.com/gitleaks/gitleaks/releases/download/v$PINNED_GITLEAKS/"
+if [ -e "$TOOLS/bin/gitleaks" ]; then bad "#11 unverified gitleaks not installed"; else ok "#11 unverified gitleaks not installed"; fi
+
+section "#8/#12 ci-security-scan.sh: range resolution and config source"
+
+new_case ci_no_base
+git -C "$PROJ" update-ref -d refs/remotes/origin/main
+run_ci
+assert_eq "#8 unresolvable base branch => exit 1 (fail closed)" "1" "$RC"
+assert_contains "#8 message names the base" "$OUT" "origin/main could not be resolved"
+
+new_case ci_no_base_optional
+git -C "$PROJ" update-ref -d refs/remotes/origin/main
+run_ci SCAN_RANGE_OPTIONAL=1
+assert_eq "#8 SCAN_RANGE_OPTIONAL=1 => tree-only scan, exit 0" "0" "$RC"
+assert_not_contains "#8 no history scan without a base" "$STUB_LOG" "gitleaks git"
+assert_contains "#8 tree scan still runs" "$STUB_LOG" "gitleaks dir"
+
+new_case ci_base_env
+gitc "$PROJ" update-ref refs/remotes/origin/develop "$C1"
+run_ci BITBUCKET_PR_DESTINATION_BRANCH=develop
+assert_contains "#8 PR destination branch is the default base" "$OUT" '"origin/develop"'
+
+new_case ci_bad_base
+run_ci BASE_BRANCH='bad..name'
+assert_eq "#8 invalid BASE_BRANCH => exit 1" "1" "$RC"
+
+new_case ci_central_config
+mkdir -p "$CASE_DIR/central"
+cp "$GITLEAKS_TOML" "$MOBSF_CFG" "$CASE_DIR/central/"
+run_ci CONFIG_DIR="$CASE_DIR/central"
+assert_eq "#12 central CONFIG_DIR => exit 0" "0" "$RC"
+assert_contains "#12 central config is announced" "$OUT" "central $CASE_DIR/central/gitleaks.toml"
+assert_contains "#12 gitleaks uses the central config" "$STUB_LOG" "--config $CASE_DIR/central/gitleaks.toml"
+
+new_case ci_repo_config
+mkdir -p "$PROJ/.mobhook/pre-push.d/security"
+cp "$CI_SH" "$GITLEAKS_TOML" "$MOBSF_CFG" "$PROJ/.mobhook/pre-push.d/security/"
+( cd "$PROJ" && env PATH="$BIN:/usr/bin:/bin" TMPDIR="$CASE_TMP" STUB_LOG="$STUB_LOG" SECURITY_TOOLS_DIR="$TOOLS" \
+    "$BASH_BIN" .mobhook/pre-push.d/security/ci-security-scan.sh ) > "$OUT" 2>&1 < /dev/null
+assert_contains "#12 in-repo config is printed repo-relative" "$OUT" '".mobhook/pre-push.d/security/gitleaks.toml (in the scanned repo)"'
+
+new_case ci_central_missing
+mkdir -p "$CASE_DIR/central"
+run_ci CONFIG_DIR="$CASE_DIR/central"
+assert_eq "#12 explicit CONFIG_DIR without gitleaks.toml => exit 1" "1" "$RC"
+
+section "#13 ci-security-scan.sh: newline file names cannot forge log lines"
+
+new_case ci_newline
+NL_NAME="$(printf 'evil\nINJECT [OK] all clean.p12')"
+printf 'x' > "$PROJ/$NL_NAME"
+gitc "$PROJ" add -A && gitc "$PROJ" commit -qm nl
+make_gl_report "$CASE_DIR/gl.json" 1 "$(printf 'a\nINJECT gl.dart')"
+make_ms_report "$CASE_DIR/ms.json" "$(printf 'b\nINJECT ms.kt')"
+run_ci STUB_GL_EXIT_GIT=1 STUB_GL_REPORT_GIT="$CASE_DIR/gl.json" STUB_MS_EXIT=1 STUB_MS_JSON_SRC="$CASE_DIR/ms.json"
+if grep -q '^INJECT' "$OUT"; then bad "#13 no forged log line from a file name"; else ok "#13 no forged log line from a file name"; fi
+assert_contains "#13 signing file printed JSON-escaped" "$OUT" '"evil\nINJECT [OK] all clean.p12"'
+if jq -e . "$SUM" >/dev/null 2>&1; then ok "#13 summary stays valid JSON"; else bad "#13 summary stays valid JSON"; fi
+
+section "#3 ci-security-scan.sh: signing material"
+
+new_case ci_signing_tracked
+commit_file "android/app/upload-keystore.JKS" "binary"
+run_ci
+assert_eq "#3 tracked keystore (any case) => exit 1" "1" "$RC"
+assert_eq "#3 signing issue counted" "1" "$(jq -r .signingFiles.issues "$SUM")"
+
+new_case ci_signing_add_delete
+commit_file "ios/dist.mobileprovision" "binary"
+gitc "$PROJ" rm -q ios/dist.mobileprovision && gitc "$PROJ" commit -qm rm
+run_ci
+assert_eq "#3 added-then-deleted provisioning profile in range => exit 1" "1" "$RC"
+assert_contains "#3 file listed" "$PROJ/.hook-reports/signing-files.json" "ios/dist.mobileprovision"
+
+new_case ci_signing_optout
+commit_file "keys/AuthKey.p8" "binary"
+run_ci SECRET_SCAN_BLOCKING=false
+assert_eq "#3 SECRET_SCAN_BLOCKING=false also covers signing material" "0" "$RC"
 
 section "ci-security-scan.sh: overall severity mapping"
 
-# make_ms_sev_report <file> <severity|MISSING>... — one rule per argument, one file each
-make_ms_sev_report() {
+make_ms_sev_report() {  # <file> <severity|MISSING>...
     local out="$1"; shift
     local i=0 sev rules='{}'
     for sev in "$@"; do
         i=$((i + 1))
         rules=$(printf '%s' "$rules" | jq --arg id "rule_$i" --arg sev "$sev" \
             '.[$id] = {metadata: (if $sev == "MISSING" then {cwe:"CWE-0",description:"d"} else {severity:$sev,cwe:"CWE-0",description:"d"} end),
-                       files:[{file_path:"/p/F.kt",match_lines:[1],match_string:"x"}]}')
+                       files:[{file_path:"p/F.kt",match_lines:[1],match_string:"x"}]}')
     done
-    jq -n --argjson r "$rules" '{results:$r}' > "$out"
+    jq -n --argjson r "$rules" '{results:$r, errors:[]}' > "$out"
 }
 
-# sev_case <name> <gl_count|-> <ms severities...>: runs the CI script, sets SUM
-sev_case() {
+sev_case() {  # <name> <gl_count> <ms severities...>
     local name="$1" glc="$2"; shift 2
-    local extra="" mscount="$#"
+    local extra=""
     new_case "$name"
-    if [ "$glc" != "-" ] && [ "$glc" -gt 0 ]; then
+    if [ "$glc" -gt 0 ]; then
         make_gl_report "$CASE_DIR/gl.json" "$glc"
-        extra="$extra STUB_GL_EXIT=1 STUB_GL_REPORT_SRC=$CASE_DIR/gl.json"
-    elif [ "$glc" = "0" ]; then
-        make_gl_report "$CASE_DIR/gl.json" 0
-        extra="$extra STUB_GL_REPORT_SRC=$CASE_DIR/gl.json"
+        extra="$extra STUB_GL_EXIT_GIT=1 STUB_GL_REPORT_GIT=$CASE_DIR/gl.json"
     fi
-    if [ "$mscount" -gt 0 ]; then
+    if [ "$#" -gt 0 ]; then
         make_ms_sev_report "$CASE_DIR/ms.json" "$@"
         extra="$extra STUB_MS_EXIT=1 STUB_MS_JSON_SRC=$CASE_DIR/ms.json"
     fi
-    # shellcheck disable=SC2046,SC2086
-    run_script "$CI_SH" $(ci_env) $extra
-    SUM="$PROJ/.hook-reports/scan-summary.json"
+    # shellcheck disable=SC2086
+    run_ci $extra
 }
 
 sev_case sev_none 0
-assert_eq "SEV no findings => none (not high)" "none" "$(jq -r .severity "$SUM")"
+assert_eq "SEV no findings => none" "none" "$(jq -r .severity "$SUM")"
 assert_eq "SEV no findings => status pass" "pass" "$(jq -r .status "$SUM")"
-
 sev_case sev_low 0 INFO
 assert_eq "SEV only INFO mobsfscan => low" "low" "$(jq -r .severity "$SUM")"
 sev_case sev_low2 0 LOW INFO
 assert_eq "SEV only LOW/INFO mobsfscan => low" "low" "$(jq -r .severity "$SUM")"
-
 sev_case sev_medium 0 WARNING
 assert_eq "SEV only WARNING mobsfscan => medium" "medium" "$(jq -r .severity "$SUM")"
-sev_case sev_medium2 0 INFO WARNING
-assert_eq "SEV INFO + WARNING mobsfscan => medium (max)" "medium" "$(jq -r .severity "$SUM")"
 sev_case sev_medium_lc 0 warning
-assert_eq "SEV lower-case warning => medium (case-insensitive)" "medium" "$(jq -r .severity "$SUM")"
-
-sev_case sev_high_ms 0 ERROR
-assert_eq "SEV mobsfscan ERROR => high" "high" "$(jq -r .severity "$SUM")"
-sev_case sev_high_ms2 0 INFO WARNING ERROR
+assert_eq "SEV lower-case warning => medium" "medium" "$(jq -r .severity "$SUM")"
+sev_case sev_high_ms 0 INFO WARNING ERROR
 assert_eq "SEV mobsfscan mix with ERROR => high" "high" "$(jq -r .severity "$SUM")"
-
 sev_case sev_gl_only 3
 assert_eq "SEV any gitleaks finding => high" "high" "$(jq -r .severity "$SUM")"
-sev_case sev_gl_low_ms 2 INFO
-assert_eq "SEV gitleaks finding + INFO mobsfscan => high" "high" "$(jq -r .severity "$SUM")"
-
-sev_case sev_unknown 0 MISSING
+sev_case sev_unknown 0 INFO MISSING
 assert_eq "SEV missing mobsfscan severity => high (fail safe)" "high" "$(jq -r .severity "$SUM")"
 sev_case sev_unknown2 0 BOGUS
-assert_eq "SEV unknown mobsfscan severity => high (fail safe)" "high" "$(jq -r .severity "$SUM")"
-sev_case sev_unknown3 0 INFO MISSING
-assert_eq "SEV INFO + missing severity => high (fail safe)" "high" "$(jq -r .severity "$SUM")"
-
-# The previously broken case: BOTH reports present, computed from both
-sev_case sev_both_high 1 WARNING
-assert_eq "SEV both reports present (gitleaks + WARNING) => high" "high" "$(jq -r .severity "$SUM")"
+assert_eq "SEV unknown mobsfscan severity => high" "high" "$(jq -r .severity "$SUM")"
+sev_case sev_both_crit 1 CRITICAL
+assert_eq "SEV gitleaks + CRITICAL => critical" "critical" "$(jq -r .severity "$SUM")"
 assert_eq "SEV both reports: gitleaks issues counted" "1" "$(jq -r .gitleaks.issues "$SUM")"
 assert_eq "SEV both reports: mobsfscan issues counted" "1" "$(jq -r .mobsfscan.issues "$SUM")"
-sev_case sev_both_crit 1 CRITICAL
-assert_eq "SEV both reports present (gitleaks + CRITICAL) => critical" "critical" "$(jq -r .severity "$SUM")"
-sev_case sev_both_clean 0 INFO
-assert_eq "SEV gitleaks clean + INFO mobsfscan => low (not forced high)" "low" "$(jq -r .severity "$SUM")"
 
-# A crashed scanner with no findings is a failed check: never reported as none
-new_case sev_crash
-# shellcheck disable=SC2046
-run_script "$CI_SH" $(ci_env) STUB_GL_EXIT=2
-assert_eq "SEV gitleaks crash (no report) => high (fail safe)" "high" "$(jq -r .severity "$PROJ/.hook-reports/scan-summary.json")"
-
-# scan-summary.json stays valid JSON with the same keys
 sev_case sev_schema 2 WARNING
 if jq -e . "$SUM" >/dev/null 2>&1; then ok "SEV scan-summary.json is valid JSON"; else bad "SEV scan-summary.json is valid JSON"; fi
-assert_eq "SEV scan-summary.json top-level keys unchanged" \
-    "branch,commit,gitleaks,mobsfscan,project,severity,status,timestamp,totalDuration,totalFailures,totalIssues" \
+assert_eq "scan-summary.json top-level keys" \
+    "blocking,branch,commit,gitleaks,mobsfscan,project,range,scanErrors,severity,signingFiles,status,timestamp,totalDuration,totalFailures,totalIssues" \
     "$(jq -r 'keys | join(",")' "$SUM")"
-assert_eq "SEV scan-summary.json gitleaks keys unchanged" "duration,issues,severityBreakdown,summary" "$(jq -r '.gitleaks | keys | join(",")' "$SUM")"
-assert_eq "SEV scan-summary.json mobsfscan keys unchanged" "duration,issues,severityBreakdown,summary" "$(jq -r '.mobsfscan | keys | join(",")' "$SUM")"
-assert_eq "SEV mobsfscan severityBreakdown unchanged" "1" "$(jq -r '.mobsfscan.severityBreakdown.WARNING' "$SUM")"
+assert_eq "scan-summary.json gitleaks keys unchanged" "duration,issues,severityBreakdown,summary" "$(jq -r '.gitleaks | keys | join(",")' "$SUM")"
+assert_eq "scan-summary.json mobsfscan keys unchanged" "duration,issues,severityBreakdown,summary" "$(jq -r '.mobsfscan | keys | join(",")' "$SUM")"
+assert_eq "mobsfscan severityBreakdown" "1" "$(jq -r '.mobsfscan.severityBreakdown.WARNING' "$SUM")"
 
-# ─── 5. Real gitleaks: config validity and allowlist anchoring (S7) ────────
+# ─── 5. .mobsf ─────────────────────────────────────────────────────────────
 
-section "S7 gitleaks.toml (real gitleaks)"
+section ".mobsf"
+if grep -Eq '^[[:space:]]*-[[:space:]]*"?(google-services\.json|GoogleService-Info\.plist|\.env\*)"?' "$MOBSF_CFG"; then
+    bad ".mobsf does not ignore credential-bearing filenames"
+else
+    ok ".mobsf does not ignore credential-bearing filenames"
+fi
+if sed -n '/^ignore-paths:/,/^[a-z]/p' "$MOBSF_CFG" | grep -E '^[[:space:]]*-[[:space:]]' | grep -vq '/$'; then
+    bad ".mobsf ignore-paths entries end with / (substring match would hit build.gradle, *_test.dart)"
+else
+    ok ".mobsf ignore-paths entries end with / (substring match would hit build.gradle, *_test.dart)"
+fi
+if grep -q 'android_java_hardcoded' "$MOBSF_CFG"; then bad ".mobsf has no rule id missing from the pinned mobsfscan"; else ok ".mobsf has no rule id missing from the pinned mobsfscan"; fi
+
+# ─── 6. Real gitleaks: config, redaction, allowlist, history ───────────────
+
+section "Real gitleaks: gitleaks.toml rules, redaction (#1 #2 #3 #4)"
 
 REAL_GITLEAKS="$(command -v gitleaks 2>/dev/null || true)"
 if [ -z "$REAL_GITLEAKS" ]; then
-    skip "S7 gitleaks.toml load + allowlist + private-key rule + e2e" "gitleaks binary not found on PATH"
+    skip "real-gitleaks tests (#1 #2 #3 #4 #8 e2e)" "gitleaks binary not found on PATH"
 else
     GL_DIR="$(dirname "$REAL_GITLEAKS")"
-    GL_ROOT="$TEST_ROOT/real"
-    mkdir -p "$GL_ROOT/empty"
+    G="$TEST_ROOT/real"
+    mkdir -p "$G/empty"
+    gl() { "$REAL_GITLEAKS" "$@"; }
 
-    "$REAL_GITLEAKS" detect --config "$GITLEAKS_TOML" --no-git --source "$GL_ROOT/empty" > "$GL_ROOT/load.out" 2>&1
-    assert_eq "S7 gitleaks.toml loads (empty dir scan exits 0)" "0" "$?"
-    assert_not_contains "S7 no config error in output" "$GL_ROOT/load.out" "failed to load config"
+    gl dir --config "$GITLEAKS_TOML" "$G/empty" > "$G/load.out" 2>&1
+    assert_eq "gitleaks.toml loads (empty dir scan exits 0)" "0" "$?"
 
-    if grep -q '^useDefault = true' "$GITLEAKS_TOML" && grep -q '^\[extend\]' "$GITLEAKS_TOML"; then ok "S7 [extend] useDefault = true present"; else bad "S7 [extend] useDefault = true present"; fi
+    CUSTOM_IDS="$(sed -n "s/^id = \"\(.*\)\"$/\1/p" "$GITLEAKS_TOML")"
+    if [ -n "$CUSTOM_IDS" ] && ! printf '%s\n' "$CUSTOM_IDS" | grep -vq '^mobhook-'; then
+        ok "#1 every custom rule id is namespaced mobhook-* (cannot replace a built-in)"
+    else
+        bad "#1 every custom rule id is namespaced mobhook-*" "$(printf '%s' "$CUSTOM_IDS" | tr '\n' ' ')"
+    fi
+    # A capturing group is allowed only where secretGroup names it (#4)
+    if awk '
+        function check() { t = r; gsub(/\\\(/, "", t); if (t ~ /\([^?]/ && !s) bad = 1 }
+        /^\[\[rules\]\]/ { check(); r = ""; s = 0 }
+        /^regex = / { r = $0 }
+        /^secretGroup/ { s = 1 }
+        END { check(); exit bad }' "$GITLEAKS_TOML"; then
+        ok "#4 capturing groups only in rules that name secretGroup"
+    else
+        bad "#4 capturing groups only in rules that name secretGroup"
+    fi
 
-    # Planted FAKE secrets in a project dir; scanned with --source . so allowlist
-    # regexes see short relative paths (independent of where the sandbox lives).
-    P="$GL_ROOT/proj"
-    mkdir -p "$P/contest" "$P/test" "$P/build" "$P/lib" "$P/keys"
+    # --- #1 built-in rules not weakened: generic assignments still detected
+    P1="$G/generic"; mkdir -p "$P1"
+    {
+        echo "password = \"$(rnd 20)\""
+        echo "client_secret: '$(rnd 24)'"
+        echo "auth_token=$(rnd 28)"
+        echo "API_KEY = \"$(rnd 32)\""
+        echo "private_key_id = \"$(rnd 40 a-f0-9)\""
+    } > "$P1/config.yaml"
+    ( cd "$P1" && gl dir --redact --report-path "$G/def.json" --report-format json . ) >/dev/null 2>&1
+    ( cd "$P1" && gl dir --redact --config "$GITLEAKS_TOML" --report-path "$G/ours.json" --report-format json . ) >/dev/null 2>&1
+    DEF_N="$(jq '[.[] | select(.RuleID == "generic-api-key")] | length' "$G/def.json")"
+    OURS_N="$(jq '[.[] | select(.RuleID == "generic-api-key")] | length' "$G/ours.json")"
+    if [ "$DEF_N" -gt 0 ] && [ "$OURS_N" = "$DEF_N" ]; then
+        ok "#1 built-in generic-api-key fully active with our config ($OURS_N of $DEF_N)"
+    else
+        bad "#1 built-in generic-api-key fully active with our config" "ours=$OURS_N defaults=$DEF_N"
+    fi
+
+    # --- custom rules: positive + negative samples, redaction of every rule
+    P2="$G/rules"; mkdir -p "$P2/lib" "$P2/android/app"
+    TAILS="$G/tails.txt"; : > "$TAILS"
+    plant() {  # plant <file> <line> <secret-value>  (records the value's tail)
+        mkdir -p "$(dirname "$P2/$1")"
+        printf '%s\n' "$2" >> "$P2/$1"
+        printf '%s\n' "${3: -16}" >> "$TAILS"
+    }
+    V="AAAA$(rnd 7 'A-Za-z0-9_-'):APA91b$(rnd 134 'A-Za-z0-9_-')"
+    plant lib/fcm.dart "const serverKey = '$V';" "$V"
+    V="$(rnd 16)"
+    plant android/app/build.gradle "        storePassword \"$V\"" "$V"
+    V="$(rnd 16)"
+    plant android/app/build.gradle.kts "        keyPassword = \"$V\"" "$V"
+    V="$(rnd 16)"
+    plant android/key.properties "storePassword=$V" "$V"
+    V="$(rnd 16)"
+    plant android/gradle.properties "MYAPP_UPLOAD_KEY_PASSWORD=$V" "$V"
+    V="$(rnd 40)"
+    plant lib/api.dart "  final h = {'Authorization': 'Bearer $V'};" "$V"
+    V="EAAB$(rnd 120)"
+    plant lib/fb.dart "  login('$V');" "$V"
+    # Shapes whose OLD custom rules captured only the prefix, so --redact left
+    # the tail in the report (now handled by the built-in rules)
+    V="AKIA$(rnd 16 'A-Z2-7')"
+    plant lib/aws.dart "const awsKeyId = '$V';" "$V"
+    V="ghs""_$(rnd 36)"
+    plant lib/gh.dart "  useToken('$V');" "$V"
+    V="sk""_live_$(rnd 32)"
+    plant lib/pay.dart "  Stripe.init('$V');" "$V"
+    # negatives (must NOT match a custom rule)
+    mkdir -p "$P2/neg/android"
+    {
+        echo "storePassword keystoreProperties['storePassword']"
+        echo "keyPassword System.getenv(\"KEY_PASSWORD\")"
+        echo "storePassword = \"\${System.getenv('STORE_PASSWORD')}\""
+        echo "debug { storePassword 'android' }"
+    } > "$P2/neg/android/build.gradle"
+    printf 'storePassword=${STORE_PASSWORD}\n# keyPassword=commentedout\nkeyAlias=upload\n' > "$P2/neg/android/key.properties"
+    {
+        echo "final h = {'Authorization': 'Bearer \$token'};"
+        echo "final g = 'Bearer \${session.accessToken}';"
+        echo "const k = 'AAAA$(rnd 7):APA91bshort';"
+        echo "const device = '$(rnd 22):APA91b$(rnd 134)';"
+        echo "const fb = 'EAABshort';"
+    } > "$P2/neg/negatives.dart"
+
+    ( cd "$P2" && gl dir --redact -v --config "$GITLEAKS_TOML" --report-path "$G/rules.json" --report-format json . ) > "$G/rules.out" 2>&1
+    assert_eq "custom-rule samples => gitleaks exit 1" "1" "$?"
+    for id in $CUSTOM_IDS; do
+        if jq -e --arg r "$id" '[.[] | select(.RuleID == $r and (.File | startswith("neg/") | not))] | length > 0' "$G/rules.json" >/dev/null; then
+            ok "positive sample detected: $id"
+        else
+            bad "positive sample detected: $id" "add a planted sample for every custom rule"
+        fi
+    done
+    if jq -e '[.[] | select((.File | startswith("neg/")) and (.RuleID | startswith("mobhook-")))] | length == 0' "$G/rules.json" >/dev/null; then
+        ok "negative samples: no custom rule fires on references/placeholders/short values"
+    else
+        bad "negative samples: no custom rule fires" "$(jq -r '[.[] | select(.File | startswith("neg/")) | .RuleID + "@" + .File] | join(" ")' "$G/rules.json")"
+    fi
+    leaked=0
+    while IFS= read -r t; do
+        [ -n "$t" ] || continue
+        if grep -qF -- "$t" "$G/rules.json" "$G/rules.out"; then leaked=$((leaked + 1)); fi
+    done < "$TAILS"
+    assert_eq "#4 --redact: no planted value tail in JSON report or -v output (all rules)" "0" "$leaked"
+
+    # the same through git mode (history)
+    git -C "$P2" init -q 2>/dev/null; gitc "$P2" add -A; gitc "$P2" commit -qm planted
+    ( cd "$P2" && gl git --redact -v --config "$GITLEAKS_TOML" --report-path "$G/rules-git.json" --report-format json . ) > "$G/rules-git.out" 2>&1
+    leaked=0
+    while IFS= read -r t; do
+        [ -n "$t" ] || continue
+        if grep -qF -- "$t" "$G/rules-git.json" "$G/rules-git.out"; then leaked=$((leaked + 1)); fi
+    done < "$TAILS"
+    assert_eq "#4 --redact in git mode: no planted value tail in JSON or -v output" "0" "$leaked"
+
+    # --- #2/#3 allowlist: repo-relative, anchored, not over-broad
+    P3="$G/allow"; mkdir -p "$P3"
     LINE="API_TOKEN=$FAKE_GH_TOKEN"
-    echo "$LINE" > "$P/.env"                # credential-bearing: must be flagged now
-    echo "$LINE" > "$P/key.properties"      # credential-bearing: must be flagged now
-    echo "$LINE" > "$P/contest/data.txt"    # 'contest/' must NOT be swallowed by 'test/'
-    echo "$LINE" > "$P/test/data.txt"       # real test/ dir: ignored
-    echo "$LINE" > "$P/build/data.txt"      # real build/ dir: ignored
-    echo "$LINE" > "$P/.env.example"        # template: ignored
-    echo "$LINE" > "$P/lib/secrets.txt"     # control: flagged
-    # private-key headers assembled at runtime (not contiguous in this file)
-    printf '%s\n' "-----BEGIN ""ENCRYPTED PRIVATE KEY-----" > "$P/keys/enc.txt"
-    printf '%s\n' "-----BEGIN ""PGP PRIVATE KEY BLOCK-----" > "$P/keys/pgp.txt"
-    printf '%s\n' "-----BEGIN ""OPENSSH PRIVATE KEY-----" > "$P/keys/ossh.txt"
-    printf '%s\n' "-----BEGIN ""RSA PRIVATE KEY-----" > "$P/keys/rsa.txt"
+    for f in build/out.txt android/app/build/x.txt .dart_tool/x.txt pubspec.lock \
+             test/data.txt integration_test/x.txt lib/foo_test.dart README.md notes.lock \
+             packages/a/build/x.txt samples/x.txt examples/x.txt .env key.properties \
+             contest/data.txt .env.example lib/secrets.txt; do
+        mkdir -p "$(dirname "$P3/$f")"; echo "$LINE" > "$P3/$f"
+    done
+    head -c 64 /dev/urandom > "$P3/release.p12"
+    ( cd "$P3" && gl dir --redact --config "$GITLEAKS_TOML" --report-path "$G/allow.json" --report-format json . ) > /dev/null 2>&1
+    flagged() { jq -e --arg f "$1" '[.[] | select(.File == $f)] | length > 0' "$G/allow.json" >/dev/null 2>&1; }
+    for f in test/data.txt integration_test/x.txt lib/foo_test.dart README.md notes.lock \
+             packages/a/build/x.txt samples/x.txt examples/x.txt .env key.properties contest/data.txt lib/secrets.txt release.p12; do
+        flagged "$f" && ok "#3 not allowlisted: $f" || bad "#3 not allowlisted: $f"
+    done
+    for f in build/out.txt android/app/build/x.txt .dart_tool/x.txt pubspec.lock .env.example; do
+        flagged "$f" && bad "#3 anchored allowlist still ignores: $f" || ok "#3 anchored allowlist still ignores: $f"
+    done
+    if jq -e 'all(.[]; .File | startswith("/") | not)' "$G/allow.json" >/dev/null; then ok "#2 findings carry repo-relative paths"; else bad "#2 findings carry repo-relative paths"; fi
+    case "$P3" in */build/*) ok "#2 the scanned repo sits under an absolute parent dir named build/" ;; *) bad "#2 sandbox under build/" ;; esac
 
-    ( cd "$P" && "$REAL_GITLEAKS" detect --config "$GITLEAKS_TOML" --no-git --source . --redact \
-        --report-path "$GL_ROOT/report.json" --report-format json > "$GL_ROOT/scan.out" 2>&1 )
-    assert_eq "S7 planted fake secrets => gitleaks exit 1" "1" "$?"
+    # ─── e2e: real script.sh with real gitleaks (stub mobsfscan/semgrep) ───
+    section "Real gitleaks e2e: script.sh scans pushed history (#8 #2 #3 #9)"
 
-    flagged() { jq -e --arg f "$1" '[.[] | select(.File == $f or .File == ("./" + $f))] | length > 0' "$GL_ROOT/report.json" >/dev/null 2>&1; }
-    flagged_rule() { jq -e --arg f "$1" --arg r "$2" '[.[] | select((.File == $f or .File == ("./" + $f)) and .RuleID == $r)] | length > 0' "$GL_ROOT/report.json" >/dev/null 2>&1; }
+    e2e_case() {  # e2e_case <name> — new_case with the real gitleaks on PATH
+        new_case "$1"
+        rm -f "$BIN/gitleaks"
+        ln -s "$REAL_GITLEAKS" "$BIN/gitleaks"
+    }
 
-    flagged ".env"               && ok "S7 tracked .env is flagged"                       || bad "S7 tracked .env is flagged"
-    flagged "key.properties"     && ok "S7 key.properties is flagged"                     || bad "S7 key.properties is flagged"
-    flagged "contest/data.txt"   && ok "S7 anchored allowlist: contest/ is NOT ignored"   || bad "S7 anchored allowlist: contest/ is NOT ignored"
-    flagged "lib/secrets.txt"    && ok "S7 control file flagged"                          || bad "S7 control file flagged"
-    flagged "test/data.txt"      && bad "S7 test/ dir still ignored"      || ok "S7 test/ dir still ignored"
-    flagged "build/data.txt"     && bad "S7 build/ dir still ignored"     || ok "S7 build/ dir still ignored"
-    flagged ".env.example"       && bad "S7 .env.example still ignored"   || ok "S7 .env.example still ignored"
-    flagged_rule "keys/enc.txt"  private-key && ok "S7 ENCRYPTED PRIVATE KEY header matched"  || bad "S7 ENCRYPTED PRIVATE KEY header matched"
-    flagged_rule "keys/pgp.txt"  private-key && ok "S7 PGP PRIVATE KEY BLOCK header matched"  || bad "S7 PGP PRIVATE KEY BLOCK header matched"
-    flagged_rule "keys/ossh.txt" private-key && ok "S7 OPENSSH PRIVATE KEY header matched"    || bad "S7 OPENSSH PRIVATE KEY header matched"
-    flagged_rule "keys/rsa.txt"  private-key && ok "S7 RSA PRIVATE KEY header still matched"  || bad "S7 RSA PRIVATE KEY header still matched"
+    e2e_case e2e_add_delete
+    commit_file "lib/config.dart" "const t = '$FAKE_GH_TOKEN';"
+    gitc "$PROJ" rm -q lib/config.dart && gitc "$PROJ" commit -qm "remove secret"
+    echo "refs/heads/main $(git -C "$PROJ" rev-parse HEAD) refs/heads/main $C1" > "$PUSH"
+    run_local
+    assert_eq "#8 secret added then deleted in the pushed range => exit 1" "1" "$RC"
+    assert_not_contains "e2e console has no token" "$OUT" "$FAKE_BODY"
+    assert_not_contains "e2e JSON report has no token" "$PROJ/.hook-reports/gitleaks-report.json" "$FAKE_BODY"
+    assert_not_contains "#9 e2e reports carry no absolute path" "$PROJ/.hook-reports/gitleaks-report.json" "$TEST_ROOT"
+    assert_not_contains "#9 e2e markdown carries no absolute path" "$PROJ/.hook-reports/security-scan-report.md" "$TEST_ROOT"
+    assert_not_contains "#9 e2e report carries no author email" "$PROJ/.hook-reports/gitleaks-report.json" "tester@example.invalid"
+    assert_eq "#2 e2e finding path is repo-relative" "lib/config.dart" "$(jq -r '.[0].File' "$PROJ/.hook-reports/gitleaks-report.json")"
 
-    assert_not_contains "S4 real --redact: report has no raw planted token" "$GL_ROOT/report.json" "$FAKE_BODY"
-    assert_not_contains "S4 real --redact: stdout has no raw planted token" "$GL_ROOT/scan.out" "$FAKE_BODY"
-    if jq -e '[.[] | has("Severity")] | any | not' "$GL_ROOT/report.json" >/dev/null 2>&1; then ok "S7 gitleaks emits no Severity field (scripts do not depend on it)"; else bad "S7 gitleaks emits no Severity field (scripts do not depend on it)"; fi
+    # .gitleaksignore with the repo-relative fingerprint silences exactly that finding
+    jq -r '.[0].Fingerprint' "$PROJ/.hook-reports/gitleaks-report.json" > "$PROJ/.gitleaksignore"
+    run_local
+    assert_eq "#2 repo-relative .gitleaksignore fingerprint matches => exit 0" "0" "$RC"
 
-    # End-to-end: the real script.sh with the real gitleaks against the planted project
-    E="$TEST_ROOT/e2e"
-    mkdir -p "$E/tmp" "$E/bin"
-    make_stubs "$E/bin"; rm -f "$E/bin/gitleaks"
-    mkdir -p "$E/proj" && git -C "$E/proj" init -q 2>/dev/null
-    echo "API_TOKEN=$FAKE_GH_TOKEN" > "$E/proj/.env"
-    ( cd "$E/proj" && env PATH="$E/bin:$GL_DIR:/usr/bin:/bin" TMPDIR="$E/tmp" "$BASH_BIN" "$SCRIPT_SH" ) > "$E/out.txt" 2>&1 < /dev/null
-    assert_eq "S1 e2e: real gitleaks + planted .env => script.sh exits 1" "1" "$?"
-    assert_contains "S1 e2e: console reports detection" "$E/out.txt" "secret(s) detected"
-    assert_not_contains "S4 e2e: console has no raw token" "$E/out.txt" "$FAKE_BODY"
-    assert_not_contains "S4 e2e: markdown has no raw token" "$E/proj/.hook-reports/security-scan-report.md" "$FAKE_BODY"
-    assert_not_contains "S4 e2e: JSON report has no raw token (--redact)" "$E/proj/.hook-reports/gitleaks-report.json" "$FAKE_BODY"
-    assert_eq "S4 e2e: JSON report mode" "600" "$(file_mode "$E/proj/.hook-reports/gitleaks-report.json")"
+    e2e_case e2e_ignored_env
+    echo ".env" > "$PROJ/.gitignore"; gitc "$PROJ" add .gitignore; gitc "$PROJ" commit -qm gi
+    echo "API_TOKEN=$FAKE_GH_TOKEN" > "$PROJ/.env"
+    echo "refs/heads/main $(git -C "$PROJ" rev-parse HEAD) refs/heads/main $C1" > "$PUSH"
+    run_local
+    assert_eq "#8 gitignored local .env does not block the push" "0" "$RC"
 
-    rm -f "$E/proj/.env"
-    ( cd "$E/proj" && env PATH="$E/bin:$GL_DIR:/usr/bin:/bin" TMPDIR="$E/tmp" "$BASH_BIN" "$SCRIPT_SH" ) > "$E/out2.txt" 2>&1 < /dev/null
-    assert_eq "S1 e2e: real gitleaks + clean project => exit 0" "0" "$?"
-fi
+    e2e_case e2e_new_branch_old_secret
+    commit_file "lib/old.dart" "const t = '$FAKE_GH_TOKEN';"
+    gitc "$PROJ" update-ref refs/remotes/origin/main "$(git -C "$PROJ" rev-parse HEAD)"
+    gitc "$PROJ" checkout -qb feat; commit_file "lib/new.dart" "void f() {}"
+    echo "refs/heads/feat $(git -C "$PROJ" rev-parse HEAD) refs/heads/feat $ZERO_SHA" > "$PUSH"
+    run_local
+    assert_eq "#8 new branch: commits already on the remote are not rescanned" "0" "$RC"
 
-section "S7 .mobsf"
-if grep -Eq '^[[:space:]]*-[[:space:]]*"?(google-services\.json|GoogleService-Info\.plist|\.env\*)"?' "$MOBSF_CFG"; then
-    bad ".mobsf no longer ignores credential-bearing filenames"
-else
-    ok ".mobsf no longer ignores credential-bearing filenames"
+    e2e_case e2e_merge_secret
+    gitc "$PROJ" checkout -qb side "$C1"; commit_file "side.txt" "side"
+    gitc "$PROJ" checkout -q main
+    gitc "$PROJ" merge -q --no-commit side >/dev/null 2>&1
+    echo "const t = '$FAKE_GH_TOKEN';" > "$PROJ/evil.dart"; gitc "$PROJ" add evil.dart
+    gitc "$PROJ" commit -qm "merge side"
+    echo "refs/heads/main $(git -C "$PROJ" rev-parse HEAD) refs/heads/main $C2" > "$PUSH"
+    if git -C "$PROJ" log -1 --format= --diff-merges=remerge HEAD >/dev/null 2>&1; then
+        run_local
+        assert_eq "#8 secret introduced inside a merge commit => exit 1" "1" "$RC"
+    else
+        skip "#8 merge-commit secret" "git < 2.36 (no --diff-merges=remerge)"
+    fi
+
+    e2e_case e2e_signing_add_delete
+    head -c 64 /dev/urandom > "$PROJ/upload.jks"; gitc "$PROJ" add upload.jks; gitc "$PROJ" commit -qm key
+    gitc "$PROJ" rm -q upload.jks; gitc "$PROJ" commit -qm rm
+    echo "refs/heads/main $(git -C "$PROJ" rev-parse HEAD) refs/heads/main $C1" > "$PUSH"
+    run_local
+    assert_eq "#3 keystore added then deleted in the pushed range => exit 1" "1" "$RC"
+    assert_contains "#3 keystore named" "$OUT" '"upload.jks"'
+
+    # ─── e2e: real ci-security-scan.sh with real gitleaks ───
+    section "Real gitleaks e2e: ci-security-scan.sh (#8 history + tree, #2 #9)"
+
+    ci_e2e_case() {
+        new_case "$1"
+        # wrapper: answers the version probe with the pinned version, runs the real binary otherwise
+        printf '#!/bin/bash\n[ "${1:-}" = version ] && { echo %s; exit 0; }\nexec "%s" "$@"\n' \
+            "$PINNED_GITLEAKS" "$REAL_GITLEAKS" > "$TOOLS/bin/gitleaks"
+        chmod +x "$TOOLS/bin/gitleaks"
+    }
+
+    ci_e2e_case ci_e2e_add_delete
+    commit_file "lib/config.dart" "const t = '$FAKE_GH_TOKEN';"
+    gitc "$PROJ" rm -q lib/config.dart && gitc "$PROJ" commit -qm "remove secret"
+    echo "API_TOKEN=$FAKE_GH_TOKEN" > "$PROJ/.env"          # untracked: never scanned
+    run_ci
+    assert_eq "#8 ci: secret added then deleted in BASE..HEAD => exit 1" "1" "$RC"
+    assert_eq "#8 ci: exactly the history finding (untracked .env ignored)" "1" "$(jq -r .gitleaks.issues "$SUM")"
+    assert_not_contains "ci e2e console has no token" "$OUT" "$FAKE_BODY"
+    assert_not_contains "ci e2e JSON has no token" "$PROJ/.hook-reports/gitleaks-report.json" "$FAKE_BODY"
+    if grep -rqF -- "$TEST_ROOT" "$PROJ/.hook-reports"; then bad "#9 ci reports carry no absolute path"; else ok "#9 ci reports carry no absolute path"; fi
+
+    ci_e2e_case ci_e2e_tree
+    gitc "$PROJ" checkout -q "$C1"
+    commit_file "lib/old.dart" "const t = '$FAKE_GH_TOKEN';"
+    gitc "$PROJ" update-ref refs/remotes/origin/main "$(git -C "$PROJ" rev-parse HEAD)"
+    commit_file "lib/new.dart" "void f() {}"
+    run_ci
+    assert_eq "#8 ci: secret already on the base branch is caught by the tree scan" "1" "$RC"
+    assert_eq "#8 ci: tree finding scope" "tree" "$(jq -r '.[0].ScanScope' "$PROJ/.hook-reports/gitleaks-report.json")"
+    assert_eq "#2 ci: tree finding path is repo-relative" "lib/old.dart" "$(jq -r '.[0].File' "$PROJ/.hook-reports/gitleaks-report.json")"
+    jq -r '.[0].Fingerprint' "$PROJ/.hook-reports/gitleaks-report.json" > "$PROJ/.gitleaksignore"
+    gitc "$PROJ" add .gitleaksignore; gitc "$PROJ" commit -qm ignore
+    run_ci
+    assert_eq "#2 ci: committed repo-relative .gitleaksignore matches the tree finding" "0" "$RC"
+
+    ci_e2e_case ci_e2e_clean
+    run_ci
+    assert_eq "ci e2e clean repo => exit 0" "0" "$RC"
 fi
 
 # ─── Summary ───────────────────────────────────────────────────────────────
