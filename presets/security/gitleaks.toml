@@ -1,240 +1,130 @@
 # =============================================================================
-# Mobile Security: Gitleaks Configuration (v8.x format)
+# Mobile Security: Gitleaks Configuration (gitleaks v8.25+ format)
 # =============================================================================
-# Gitleaks config for mobile security scanning
-# Focus: Detect API keys, credentials, and sensitive data in Flutter projects
+# Reviewed against the built-in default ruleset of gitleaks v8.30.1
+# (https://github.com/gitleaks/gitleaks/blob/v8.30.1/config/gitleaks.toml).
+#
+# The scripts run gitleaks FROM THE REPOSITORY ROOT with a relative source, so
+# every path below is matched against a repo-relative path such as
+# "android/app/build/x" (never an absolute /Users/... or /home/... path), and
+# .gitleaksignore fingerprints at the repo root are repo-relative too.
+#
+# This file is project-owned: `mobhook update` keeps it. CI can point
+# CONFIG_DIR at a central read-only copy instead (see ci-security-scan.sh).
 # =============================================================================
 
 title = "mobhook Security Gitleaks Configuration"
 
-# Inherit gitleaks' built-in ruleset; the custom rules below add to / override it
-# (a local rule with the same id replaces the built-in one).
+# The ~220 built-in rules run too. Custom rules use unique "mobhook-*" ids: a
+# custom rule that reuses a built-in id REPLACES that built-in rule, which
+# silently weakened detection before (e.g. a custom "generic-api-key").
 [extend]
 useDefault = true
 
-# NOTE: `severity` on the rules below is informational only. gitleaks does not
-# read it and does not emit it in reports; nothing in mobhook depends on it.
-
 # ═══════════════════════════════════════════════════════════════════════════
-# CUSTOM RULES FOR MOBILE SECRET DETECTION
+# CUSTOM RULES: mobile-specific secrets the built-in rules do not cover
 # ═══════════════════════════════════════════════════════════════════════════
+# Rules for things the defaults already catch were removed (Firebase/Google
+# API keys -> gcp-api-key, AWS -> aws-access-token / generic-api-key, GitHub,
+# Stripe, Slack, SendGrid, Twilio, Mailgun, Shopify, JWT, PEM/PKCS#8 private
+# keys incl. Apple .p8 key files -> private-key, hardcoded Dart secrets ->
+# generic-api-key).
+#
+# Redaction contract: gitleaks treats the FIRST capture group (or the group
+# named by secretGroup) as the secret, and --redact masks only that. Every
+# group below is therefore non-capturing (?:...), except a group that is the
+# whole secret and is named by secretGroup. tests/shell/presets/run_tests.sh
+# plants a value for every rule here and fails if any part of it survives
+# --redact.
 
 [[rules]]
-id = "firebase-api-key"
-description = "Firebase API Key Pattern"
-regex = '''AIzaSy[A-Za-z0-9_-]{35}'''
-keywords = ["AIzaSy"]
-severity = "ERROR"
+id = "mobhook-fcm-legacy-server-key"
+description = "Firebase Cloud Messaging legacy server key (AAAA...:APA91...)"
+regex = '''\bAAAA[A-Za-z0-9_-]{7}:APA91[A-Za-z0-9_-]{100,}'''
+keywords = ["apa91"]
 
 [[rules]]
-id = "aws-access-key"
-description = "AWS Access Key ID"
-regex = '''(A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}'''
-keywords = ["AKIA", "ASIA", "ABIA", "ACCA"]
-severity = "ERROR"
+id = "mobhook-android-signing-password-gradle"
+description = "Android keystore/key password hardcoded in a Gradle build script"
+path = '''(?i)\.gradle(?:\.kts)?$'''
+regex = '''(?i)\b(?:store|key)Password\s*(?:=\s*|\(\s*)?["']([^"'$\s]{4,})["']'''
+secretGroup = 1
+keywords = ["storepassword", "keypassword"]
+[[rules.allowlists]]
+description = "Public default password of the Android debug keystore"
+regexes = ['''^android$''']
 
 [[rules]]
-id = "aws-secret-key"
-description = "AWS Secret Key"
-regex = '''aws_secret_access_key\s*=\s*["\']?[A-Za-z0-9/+=]{40}["\']?'''
-keywords = ["aws_secret_access_key"]
-severity = "ERROR"
+id = "mobhook-android-signing-password-properties"
+description = "Android keystore/key password in a properties file (key.properties, gradle.properties, ...)"
+path = '''(?i)\.properties$'''
+regex = '''(?im)^[ \t]*[\w.-]*?(?:store|key)[_.-]?password[ \t]*[=:][ \t]*([^\s$#][^\s]{3,})'''
+secretGroup = 1
+keywords = ["storepassword", "keypassword", "store_password", "key_password"]
+[[rules.allowlists]]
+description = "Public default password of the Android debug keystore"
+regexes = ['''^android$''']
 
 [[rules]]
-id = "github-pat"
-description = "GitHub Personal Access Token"
-regex = '''ghp_[A-Za-z0-9]{36}'''
-keywords = ["ghp_"]
-severity = "ERROR"
-
-[[rules]]
-id = "github-oauth"
-description = "GitHub OAuth Token"
-regex = '''gho_[A-Za-z0-9]{36}'''
-keywords = ["gho_"]
-severity = "ERROR"
-
-[[rules]]
-id = "github-app"
-description = "GitHub App Token"
-regex = '''(ghu|ghs|ghr)_[A-Za-z0-9]{36}'''
-keywords = ["ghu_", "ghs_", "ghr_"]
-severity = "ERROR"
-
-[[rules]]
-id = "stripe-api-key"
-description = "Stripe API Key"
-regex = '''(pk|sk|sk_test|sk_live)_[a-z]{2}_[0-9A-Za-z]{24,}'''
-keywords = ["pk_", "sk_", "sk_test", "sk_live"]
-severity = "ERROR"
-
-[[rules]]
-id = "slack-token"
-description = "Slack API Token"
-regex = '''xox[baprs]-[A-Za-z0-9-]{10,50}'''
-keywords = ["xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-"]
-severity = "ERROR"
-
-[[rules]]
-id = "slack-webhook"
-description = "Slack Webhook URL"
-regex = '''hooks\.slack\.com/services/[A-Z0-9]{9,}/[A-Z0-9]{9,}/[A-Za-z0-9_]{24}'''
-keywords = ["hooks.slack.com"]
-severity = "ERROR"
-
-[[rules]]
-id = "sendgrid-key"
-description = "SendGrid API Key"
-regex = '''SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}'''
-keywords = ["SG."]
-severity = "ERROR"
-
-[[rules]]
-id = "twilio-key"
-description = "Twilio API Key"
-regex = '''SK[0-9a-f]{32}'''
-keywords = ["SK"]
-severity = "ERROR"
-
-[[rules]]
-id = "mailgun-key"
-description = "Mailgun API Key"
-regex = '''key-[0-9a-zA-Z]{32}'''
-keywords = ["key-"]
-severity = "ERROR"
-
-[[rules]]
-id = "generic-api-key"
-description = "Generic API Key in code"
-regex = '''(?:api[_-]?key|apikey)\s*[:=]\s*["\'][A-Za-z0-9_\-]{20,}["\']'''
+id = "mobhook-authorization-bearer-token"
+description = "Hardcoded HTTP Authorization bearer token"
+regex = '''(?i)\bbearer[ \t]+([A-Za-z0-9_~+/-]{20,}(?:\.[A-Za-z0-9_~+/-]+)*=*)'''
+secretGroup = 1
 entropy = 3.5
-keywords = ["apikey", "api_key", "api-key"]
-severity = "ERROR"
+keywords = ["bearer"]
 
 [[rules]]
-id = "jwt-token"
-description = "JWT Token"
-regex = '''eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*'''
-entropy = 4.0
-keywords = ["eyJ"]
-severity = "ERROR"
-
-[[rules]]
-id = "private-key"
-description = "Private Key"
-regex = '''-----BEGIN (?:(?:RSA|DSA|EC|OPENSSH|ENCRYPTED|PGP) )?PRIVATE KEY(?: BLOCK)?-----'''
-keywords = ["-----BEGIN"]
-severity = "ERROR"
-
-[[rules]]
-id = "facebook-token"
-description = "Facebook Access Token"
-regex = '''EAAB[a-z0-9A-Z]{20,}'''
-keywords = ["EAAB"]
-severity = "ERROR"
-
-[[rules]]
-id = "twitter-key"
-description = "Twitter Bearer Token"
-regex = '''[Bb]earer\s+[A-Za-z0-9]{35,44}'''
-keywords = ["bearer", "twitter"]
-severity = "ERROR"
-
-[[rules]]
-id = "shopify-token"
-description = "Shopify Access Token"
-regex = '''shpat_[a-fA-F0-9]{32}'''
-keywords = ["shpat_"]
-severity = "ERROR"
-
-[[rules]]
-id = "flutter-hardcoded-secret"
-description = "Hardcoded secret in Flutter code"
-regex = '''(?:const|final|static)\s+String\s+(?:secret|token|password|apiKey)\s*=\s*["\'][A-Za-z0-9_\-]{16,}["\']'''
-entropy = 3.0
-keywords = ["secret", "token", "password", "apiKey"]
-severity = "ERROR"
+id = "mobhook-facebook-access-token"
+description = "Facebook user/app access token (EAAB prefix; the built-in rule covers EAAM/EAAC page tokens only)"
+regex = '''\bEAAB[A-Za-z0-9]{40,}'''
+entropy = 3.5
+keywords = ["eaab"]
 
 # ═══════════════════════════════════════════════════════════════════════════
-# ALLOWLIST - Files that are gitignored or safe to ignore
+# ALLOWLIST - generated / vendored paths only (repo-relative, anchored)
 # ═══════════════════════════════════════════════════════════════════════════
+# Kept deliberately small. NOT allowlisted on purpose:
+#   - tests, samples, examples, *.md, *.svg: secrets there are still secrets;
+#     mark a reviewed false positive in .gitleaksignore instead.
+#   - credential files (.env, key.properties, google-services.json, ...).
+#   - signing material (.jks, .keystore, .p12, .pfx, .p8, .mobileprovision):
+#     the scripts block such files separately (signing-material check).
+# The built-in global allowlist (images, fonts, node_modules, package-lock.json,
+# yarn.lock, ...) still applies.
 
-[allowlist]
-description = "Allowlist for generated/vendored paths and false positives"
-# Path regexes are anchored on a path-segment boundary: (^|/) so that e.g.
-# 'test/' does not also swallow 'contest/' or 'latest/'.
-# Credential-bearing files (.env, key.properties, keystore.properties,
-# service_account_key.json, google-services.json, GoogleService-Info.plist) are
-# deliberately NOT allowlisted: if a copy is tracked/present it must be flagged.
-# Keep them untracked via .gitignore.
+[[allowlists]]
+description = "Build outputs, vendored code, lockfiles and scan reports"
 paths = [
-    # Metadata/tool directories
-    '''(^|/)\.entire/''',
-    '''(^|/)\.mobhook-ci/''',
-    '''(^|/)qa_tools/''',
-    '''(^|/)TalentaTests/''',
+    # Build outputs at their standard Flutter / Android / iOS locations
+    '''^build/''',
+    '''^\.dart_tool/''',
+    '''^\.gradle/''',
+    '''^android/build/''',
+    '''^android/app/build/''',
+    '''^android/\.gradle/''',
+    '''^ios/build/''',
+    '''^ios/Pods/''',
+    '''^ios/\.symlinks/''',
+    '''^macos/Pods/''',
+    '''^Pods/''',
+    '''^\.git/''',
 
-    # Lock files
-    '''(^|/)package-lock\.json$''',
-    '''(^|/)yarn\.lock$''',
-    '''(^|/)pubspec\.lock$''',
-    '''(^|/)Podfile\.lock$''',
-    '''(^|/)Gemfile\.lock$''',
-    '''\.lock$''',
+    # Exact lockfile names (hashes trip the generic rules)
+    '''(?:^|/)pubspec\.lock$''',
+    '''(?:^|/)Podfile\.lock$''',
+    '''(?:^|/)Gemfile\.lock$''',
+    '''(?:^|/)Cargo\.lock$''',
+    '''(?:^|/)package-lock\.json$''',
+    '''(?:^|/)yarn\.lock$''',
 
-    # Build directories
-    '''(^|/)\.git/''',
-    '''(^|/)\.dart_tool/''',
-    '''(^|/)build/''',
-    '''(^|/)\.gradle/''',
-    '''(^|/)node_modules/''',
-    '''(^|/)Pods/''',
+    # App bundles (binary archives; gitleaks does not unpack them by default)
+    '''\.(?:apk|aab|ipa)$''',
 
-    # Test directories
-    '''(^|/)test/''',
-    '''(^|/)test_driver/''',
-    '''(^|/)integration_test/''',
-    '''\.test\.dart$''',
-    '''_test\.dart$''',
+    # Placeholder templates (real .env files are NOT allowlisted)
+    '''(?:^|/)\.env\.(?:example|sample)$''',
 
-    # Sample/Example directories
-    # NOTE: 'example/' is commented out by default for mobhook's own example directory
-    # Uncomment for production use if you want to exclude example directories from scanning
-    '''(^|/)samples/''',
-    # '''(^|/)example/''',
-    '''(^|/)examples/''',
-    '''(^|/)sample/''',
-
-    # Binary files
-    '''\.apk$''',
-    '''\.aab$''',
-    '''\.ipa$''',
-    '''\.keystore$''',
-    '''\.jks$''',
-    '''\.p12$''',
-    '''\.pfx$''',
-
-    # Media files
-    '''\.png$''',
-    '''\.jpg$''',
-    '''\.jpeg$''',
-    '''\.gif$''',
-    '''\.svg$''',
-    '''\.pdf$''',
-
-    # Generated/IDE
-    '''\.iml$''',
-    '''\.xcarchive$''',
-    '''\.framework$''',
-
-    # Example/template files (placeholders only; real .env files are NOT allowlisted)
-    '''(^|/)\.env\.example$''',
-    '''(^|/)\.env\.sample$''',
-    '''\.md$''',
-
-    # Scan reports (avoid self-detection)
-    '''(^|/)\.hook-reports/''',
-    '''(^|/)gitleaks-report\.json$''',
-    '''(^|/)mobsfscan-report\.json$''',
-    '''(^|/)security-scan-report\.md$'''
+    # Tool metadata and mobhook's own (redacted) reports
+    '''^\.entire/''',
+    '''^\.mobhook-ci/''',
+    '''^\.hook-reports/''',
 ]
