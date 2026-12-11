@@ -45,15 +45,21 @@ Security hardening release. Several defaults change; see **Upgrading** below.
   removed.
 - `security` preset: scans the pushed commits (local) and the branch range plus tracked tree
   (CI) instead of the working tree; secrets added and later deleted are caught. Commits that
-  add signing material (`.jks`, `.keystore`, `.p12`, `.pfx`, `.p8`, `.mobileprovision`) are
-  blocked.
+  add signing material are blocked, by name (`.jks`, `.keystore`, `.bks`, `.jceks`, `.p12`,
+  `.pfx`, `.p8`, `.mobileprovision`, also with a `.b64`/`.base64`/`.txt` suffix) or by keystore
+  content.
+- `security` preset: shallow CI clones are deepened (or the scan fails); secrets added inside
+  octopus merges, and tags pointing at trees or blobs, are scanned; tree exports ignore
+  `.gitattributes` (`working-tree-encoding`, `export-ignore`); committed `build/`, `.dart_tool/`
+  and `.hook-reports/` content is no longer allowlisted.
 - `ci-security-scan.sh` fails on secrets and signing material by default (it exited 0 unless
   `FAIL_ON_FINDINGS=1`), and on any scanner crash or unreadable report.
 - The local hook fails when a scanner is missing instead of skipping the scan.
-- Scanners in CI are pinned and verified: gitleaks 8.30.1 (SHA-256 checked), mobsfscan 1.2.0,
-  semgrep 1.172.0, installed with Python 3.11–3.13; no unpinned fallbacks.
-- Reports no longer contain secrets, absolute paths, commit author names/emails or raw source
-  snippets; file names are escaped in logs.
+- Scanners in CI are pinned and verified: gitleaks 8.30.1 (archive and binary SHA-256, checked
+  on every run), mobsfscan 1.2.0 and semgrep 1.172.0 installed into a private venv from a fully
+  hashed lock (`pip --require-hashes`); no unpinned fallbacks, and pipx is no longer used.
+- Reports no longer contain secrets, absolute paths, commit author names/emails, commit
+  messages or raw source snippets; file names are escaped in logs.
 - Remote rules: the cache is keyed by URL and ref and used only when it matches the pinned
   commit; a sync failure is an error (`--allow-bundled-fallback` to opt out); archive remotes
   require `remote.sha256`; `remote.ref` is validated; tokens in URL query strings or SSH user
@@ -104,7 +110,11 @@ Security hardening release. Several defaults change; see **Upgrading** below.
 - Customised `gitleaks.toml`/`.mobsf`: review with `mobhook diff-preset security`, then add
   the `# mobhook: reviewed-against <version>` first line (needed again after each upgrade).
 - CI: the scan now fails on secrets; set `SECRET_SCAN_BLOCKING=false` only as a temporary
-  opt-out. Runners need jq, curl, tar, pipx and Python 3.11–3.13.
+  opt-out. Runners need jq, curl, tar, sha256sum or shasum, and Python 3.11–3.13 with venv
+  (Linux with glibc ≥ 2.34, or macOS arm64; Intel macOS is not supported); pipx is no longer
+  needed.
+- Committed build outputs or report directories are now scanned: remove them from git or add
+  reviewed `.gitleaksignore` entries.
 - Regenerate `.gitleaksignore` entries that contain absolute paths.
 - Config that used to be accepted and is now rejected: `.zip` remotes, query strings in
   `remote.url`, unsafe `remote.ref` values, step names equal to a hook type.

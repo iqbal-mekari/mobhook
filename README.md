@@ -136,7 +136,8 @@ Preset scripts (`*.sh`) are restored from the bundled version on every `update`,
 **Local hook (`.mobhook/security/script.sh`)**
 
 - Scans the commits being pushed (`gitleaks git` over the pushed range), so a secret added and later deleted on the branch is still caught, and git-ignored local files such as `.env` are not scanned.
-- Blocks pushing signing material: `.jks`, `.keystore`, `.p12`, `.pfx`, `.p8`, `.mobileprovision`.
+- Blocks pushing signing material, by name (`.jks`, `.keystore`, `.bks`, `.jceks`, `.p12`, `.pfx`, `.p8`, `.mobileprovision`, also with a `.b64`/`.base64`/`.txt` suffix) and by content (Java KeyStore/JCEKS magic bytes).
+- Also scans a pushed tag that points directly at a tree or blob, and runs mobsfscan on the pushed commit's files, not the working tree.
 - Requires `gitleaks`, `mobsfscan` and `semgrep` on `PATH`; a missing scanner blocks the push and prints the install command. The hook never installs anything. `MOBHOOK_ALLOW_MISSING_SCANNERS=1` downgrades a missing scanner to a warning.
 - Run manually, it scans `origin/<default branch>..HEAD` (`BASE_BRANCH` overrides the base).
 - False positive: add its fingerprint (`file:rule:line`, repo-relative) as one line in `.gitleaksignore` at the repo root and commit it.
@@ -145,8 +146,11 @@ Preset scripts (`*.sh`) are restored from the bundled version on every `update`,
 
 - Scans the branch's commits (`BASE_BRANCH..HEAD`) and the tracked tree, with pinned, checksum-verified scanner versions installed into a private cache.
 - Fails on any gitleaks or signing-material finding, and on any scanner error. mobsfscan findings are reported but do not fail unless `FAIL_ON_FINDINGS=1`.
-- Writes JSON reports to `.hook-reports/` (secrets, author emails and raw source snippets are stripped). Keep them as CI artifacts.
-- Needs on the runner: git, jq, curl, tar, `sha256sum` or `shasum`, pipx, and Python 3.11–3.13.
+- Writes JSON reports to `.hook-reports/` (secrets, commit authors and messages, and raw source snippets are stripped). Keep them as CI artifacts.
+- A shallow clone is deepened until the whole `BASE_BRANCH..HEAD` range is present; if that fails, the scan fails. `clone: depth: full` avoids the extra fetches.
+- The tree is exported as stored in git, ignoring `.gitattributes` (`working-tree-encoding`, `export-ignore`).
+- gitleaks in the scanner cache is re-verified by SHA-256 on every run; the Python venv is not. Do not share `SECURITY_TOOLS_DIR` between pipelines of different trust (e.g. untrusted PR builds and release builds).
+- Needs on the runner: git, jq, curl, tar, `sha256sum` or `shasum`, and Python 3.11–3.13 with the `venv` module (Debian/Ubuntu: `python3-venv`). Supported runners: Linux x86_64/arm64 with glibc ≥ 2.34, and macOS arm64 (not Intel macOS).
 
 | Variable | Effect |
 |----------|--------|
@@ -156,7 +160,7 @@ Preset scripts (`*.sh`) are restored from the bundled version on every `update`,
 | `FAIL_ON_FINDINGS=1` | Also fail on mobsfscan findings |
 | `CONFIG_DIR` | Directory with `gitleaks.toml` and `.mobsf` to use instead of the repo's copy (e.g. a central, read-only config) |
 | `SECURITY_TOOLS_DIR` | Scanner cache (default `${XDG_CACHE_HOME:-$HOME/.cache}/mobhook-security`) |
-| `SECURITY_PYTHON` | Python 3.11–3.13 interpreter for the pipx installs |
+| `SECURITY_PYTHON` | Python 3.11–3.13 interpreter used to create the scanner venv |
 
 Example Bitbucket Pipelines step:
 
