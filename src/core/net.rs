@@ -180,11 +180,24 @@ pub fn redact_url(url: &str) -> String {
             if parsed.query().is_some() {
                 parsed.set_query(Some("****"));
             }
+            if parsed.fragment().is_some() {
+                parsed.set_fragment(Some("****"));
+            }
             return parsed.to_string();
         }
     }
 
-    // Unparseable or scp-like: mask anything before '@' in the authority part.
+    // Unparseable or scp-like: mask query/fragment, then anything before '@'
+    // in the authority part.
+    let mut cut = url.to_string();
+    for sep in ['?', '#'] {
+        if let Some(i) = cut.find(sep) {
+            cut.truncate(i);
+            cut.push(sep);
+            cut.push_str("****");
+        }
+    }
+    let url = cut.as_str();
     let start = url.find("://").map(|i| i + 3).unwrap_or(0);
     let end = url[start..]
         .find('/')
@@ -336,6 +349,26 @@ mod tests {
             "****@github.com:org/r.git"
         );
         assert_eq!(redact_url("not a url"), "not a url");
+    }
+
+    #[test]
+    fn b9_redacts_fragments() {
+        let secret = "0".repeat(24);
+        for url in [
+            format!("https://example.com/r.git#{secret}"),
+            format!("https://example.com/r.git?a=1#{secret}"),
+            format!("git@example.com:org/r.git#{secret}"),
+            format!("git@example.com:org/r.git?t={secret}"),
+        ] {
+            let shown = redact_url(&url);
+            assert!(!shown.contains(&secret), "{shown}");
+            assert!(shown.contains("****"), "{shown}");
+        }
+        let err = format!(
+            "{:#}",
+            validate_remote_url(&format!("https://example.com/r.git#{secret}")).unwrap_err()
+        );
+        assert!(!err.contains(&secret), "{err}");
     }
 
     #[test]
