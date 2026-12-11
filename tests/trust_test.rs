@@ -343,7 +343,14 @@ fn b2_branch_without_hook_files_runs_nothing_quietly() {
     p.touch_and_stage("x");
     let out = p.git(&["commit", "-q", "-m", "c"]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(!stderr(&out).contains("mobhook"), "{}", stderr(&out));
+    // Info (a): one notice for the gating hook, nothing for advisory ones.
+    let err = stderr(&out);
+    assert_eq!(
+        err.matches("no .mobhook/ on this branch").count(),
+        1,
+        "{err}"
+    );
+    assert!(!err.contains("reference-transaction"), "{err}");
 }
 
 #[test]
@@ -600,11 +607,17 @@ fn b12_first_init_trusts_only_mobhook_content() {
         "{}",
         stdout(&out)
     );
-    // M1: no dispatchers from an untrusted config, so nothing runs yet.
-    assert!(!root.join(".git/hooks/pre-commit").exists());
+    // Dispatchers are installed (secure default) but refuse until trusted.
+    assert!(root.join(".git/hooks/pre-commit").exists());
     fs::write(root.join("file.txt"), "x").unwrap();
     sb.git_ok(&root, &["add", "file.txt"]);
-    sb.git_ok(&root, &["commit", "-q", "-m", "c"]);
+    let out = sb.git(&root, &["commit", "-q", "-m", "c"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("refusing to run the pre-commit hook"),
+        "{}",
+        stderr(&out)
+    );
     assert!(!log.exists());
     // After an explicit trust the dispatchers are installed and run it.
     let out = sb
@@ -1119,4 +1132,189 @@ fn info_a_trust_refuses_inside_a_hook() {
     let out = fs::read_to_string(&out_file).unwrap();
     assert!(out.contains("inside a running hook"), "{out}");
     assert!(!out.contains("rc=0"), "{out}");
+}
+
+// --- Round 4 ---
+
+const SCAN: &str = "top=$(git rev-parse --show-toplevel) || exit 1\nif git -C \"$top\" grep -q FAKE_TOKEN_ HEAD --; then echo 'secret found' >&2; exit 1; fi";
+
+/// Origin repo whose pre-push hook "scans" for FAKE_TOKEN_, trusted and committed.
+fn scanner_repo(sb: &Sandbox) -> PathBuf {
+    let root = sb.repo("origin");
+    write_step(&root, "scan", SCAN);
+    fs::write(
+        root.join("mobhook.yaml"),
+        "mode: blocking\nhooks:\n  pre-push:\n    order:\n      - scan\n",
+    )
+    .unwrap();
+    for args in [&["init"][..], &["trust", "--yes"][..]] {
+        let out = sb.cmd(BIN, &root).args(args).output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+    }
+    sb.git_ok(&root, &["add", "-A"]);
+    sb.git_ok(&root, &["commit", "-q", "-m", "init"]);
+    root
+}
+
+fn plant_token(sb: &Sandbox, root: &Path) {
+    fs::write(
+        root.join("token.txt"),
+        format!("FAKE_TOKEN_{}\n", "0".repeat(20)),
+    )
+    .unwrap();
+    sb.git_ok(root, &["add", "token.txt"]);
+    sb.git_ok(root, &["commit", "-q", "-m", "oops"]);
+}
+
+#[test]
+fn r4_1_push_from_inside_dot_git_is_still_gated() {
+    let sb = Sandbox::new(BIN);
+    let root = scanner_repo(&sb);
+    let bare = sb.path().join("remote.git");
+    sb.git_ok(sb.path(), &["init", "-q", "--bare", bare.to_str().unwrap()]);
+    sb.git_ok(&root, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    plant_token(&sb, &root);
+
+    let dot_git = root.join(".git");
+    let out = sb.git(&dot_git, &["push", "-q", "origin", "main"]);
+    assert!(!out.status.success(), "push from .git/ bypassed the scan");
+    assert!(stderr(&out).contains("secret found"), "{}", stderr(&out));
+
+    // An untrusted tree is refused from inside .git/ as well.
+    write_step(&root, "scan", "exit 0");
+    let out = sb
+        .cmd(BIN, &dot_git)
+        .args(["hook-run", "pre-push", "origin", "x"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("refusing to run the pre-push hook"),
+        "{}",
+        stderr(&out)
+    );
+    let out = sb.git(&dot_git, &["push", "-q", "origin", "main"]);
+    assert!(!out.status.success());
+}
+
+#[test]
+fn r4_2_fresh_clone_is_gated_before_and_after_trust() {
+    let sb = Sandbox::new(BIN);
+    let origin = scanner_repo(&sb);
+    let clone = sb.path().join("clone");
+    sb.git_ok(
+        sb.path(),
+        &[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    let clone = clone.canonicalize().unwrap();
+    let out = sb.cmd(BIN, &clone).arg("init").output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        clone.join(".git/hooks/pre-push").is_file(),
+        "no dispatcher after init"
+    );
+    plant_token(&sb, &clone);
+
+    // Untrusted: refused, nothing pushed.
+    let out = sb.git(&clone, &["push", "-q", "origin", "HEAD:feature"]);
+    assert!(
+        !out.status.success(),
+        "unscanned first push from a fresh clone"
+    );
+    assert!(
+        stderr(&out).contains("refusing to run the pre-push hook"),
+        "{}",
+        stderr(&out)
+    );
+
+    // Info (e): doctor points at trust, not update.
+    let doctor = sb.cmd(BIN, &clone).arg("doctor").output().unwrap();
+    assert!(
+        stdout(&doctor).contains("mobhook trust"),
+        "{}",
+        stdout(&doctor)
+    );
+    fs::remove_file(clone.join(".git/hooks/pre-push")).unwrap();
+    let doctor = sb.cmd(BIN, &clone).arg("doctor").output().unwrap();
+    assert!(
+        stdout(&doctor)
+            .contains("dispatcher missing -- review the changes and run \"mobhook trust\""),
+        "{}",
+        stdout(&doctor)
+    );
+
+    // Trusted: the scan runs and blocks the token.
+    let out = sb
+        .cmd(BIN, &clone)
+        .args(["trust", "--yes"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = sb.git(&clone, &["push", "-q", "origin", "HEAD:feature"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("secret found"), "{}", stderr(&out));
+}
+
+#[test]
+fn r4_3_candidates_in_sibling_worktrees_or_behind_symlinks_are_skipped() {
+    let (sb, root) = project_with_vanished_binary();
+    let pwned = sb.path().join("pwned");
+    let fake_body = format!(
+        "#!/bin/sh\necho mobhook 9.9.9\ntouch '{}'\n",
+        pwned.display()
+    );
+
+    // (a) A PATH dir inside a sibling linked worktree.
+    let wt = sb.path().join("wt2");
+    assert!(sb
+        .cmd("git", &root)
+        .env("MOBHOOK", "0")
+        .args(["worktree", "add", "-q", "-b", "side", wt.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    fs::create_dir_all(wt.join("bin")).unwrap();
+    fs::write(wt.join("bin/mobhook"), &fake_body).unwrap();
+    fs::set_permissions(wt.join("bin/mobhook"), fs::Permissions::from_mode(0o755)).unwrap();
+    let out = sb
+        .cmd("git", &root)
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", wt.join("bin").display()),
+        )
+        .args(["commit", "-q", "-m", "c"])
+        .output()
+        .unwrap();
+    assert!(!pwned.exists(), "mobhook from a sibling worktree ran");
+    if !homebrew_mobhook_is_new() {
+        assert!(!out.status.success());
+    }
+
+    // (b) An outside PATH entry whose mobhook symlinks into the repo.
+    fs::create_dir_all(root.join("tools")).unwrap();
+    fs::write(root.join("tools/mobhook"), &fake_body).unwrap();
+    fs::set_permissions(
+        root.join("tools/mobhook"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let outside = sb.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(root.join("tools/mobhook"), outside.join("mobhook")).unwrap();
+    let out = sb
+        .cmd("git", &root)
+        .env("PATH", format!("{}:/usr/bin:/bin", outside.display()))
+        .args(["commit", "-q", "-m", "c"])
+        .output()
+        .unwrap();
+    assert!(!pwned.exists(), "symlinked in-repo mobhook ran");
+    if !homebrew_mobhook_is_new() {
+        assert!(!out.status.success());
+    }
 }

@@ -308,7 +308,7 @@ impl<'a> HookManager<'a> {
     pub fn activate(&self, config: &MobhookConfig) -> Result<()> {
         let dirs = GitDirs::locate(&self.project_root)?;
         self.fix_hooks_path(&dirs, true)?;
-        self.install_dispatchers(&dirs, config)?;
+        self.install_dispatchers(&dirs, config, true)?;
         let legacy = dirs.legacy_dispatcher_dir();
         if legacy.is_dir() {
             fs::remove_dir_all(&legacy).ok();
@@ -425,7 +425,10 @@ impl<'a> HookManager<'a> {
         if config_trusted {
             self.activate(config)?;
         } else {
+            // Untrusted config: add missing dispatchers (they refuse until
+            // trust), never remove one or move a user hook.
             self.repair_existing()?;
+            self.install_dispatchers(&dirs, config, false)?;
         }
         Ok(Applied { report, recorded })
     }
@@ -739,7 +742,16 @@ impl<'a> HookManager<'a> {
     /// Write a dispatcher for each configured hook type into git's hooks dir,
     /// backing up any existing non-mobhook hook file, and remove dispatchers
     /// (restoring backups) for hook types no longer configured.
-    fn install_dispatchers(&self, dirs: &GitDirs, config: &MobhookConfig) -> Result<()> {
+    /// With an untrusted `config` (`trusted == false`) dispatchers are only
+    /// added where no hook file exists yet (they refuse until trusted, so a
+    /// fresh clone is gated from its first push); nothing is removed and no
+    /// user hook is moved.
+    fn install_dispatchers(
+        &self,
+        dirs: &GitDirs,
+        config: &MobhookConfig,
+        trusted: bool,
+    ) -> Result<()> {
         let dir = dirs.hooks_dir();
         ensure_real_dir(&dir)?;
         let backups = dirs.backup_hooks_dir();
@@ -765,6 +777,12 @@ impl<'a> HookManager<'a> {
             let ours = meta.as_ref().is_some_and(|m| m.file_type().is_file())
                 && fs::read(&path).is_ok_and(|c| is_dispatcher(&c));
             if configured.contains(hook_type) {
+                if meta.is_some() && !ours && !trusted {
+                    self.log_warn(&format!(
+                        ".git/hooks/{hook_type} is not a mobhook dispatcher; it is left in place until you trust mobhook.yaml (\"mobhook trust\")"
+                    ));
+                    continue;
+                }
                 if meta.is_some() && !ours {
                     let backup = backups.join(hook_type);
                     if fs::symlink_metadata(&backup).is_ok() {
@@ -788,7 +806,7 @@ impl<'a> HookManager<'a> {
                     write_atomic(&dir, hook_type, script.as_bytes(), true)?;
                     self.log_success(&format!("Installed dispatcher .git/hooks/{hook_type}"));
                 }
-            } else if ours {
+            } else if ours && trusted {
                 fs::remove_file(&path)?;
                 let backup = backups.join(hook_type);
                 if fs::symlink_metadata(&backup).is_ok() {

@@ -99,16 +99,27 @@ pub fn run() -> Result<()> {
     match GitDirs::locate(&project_root) {
         Err(e) => issue(&logger, &format!("{e:#}")),
         Ok(dirs) => {
+            // With an untrusted mobhook.yaml, `update` cannot install or
+            // remove dispatchers: trusting is the fix.
+            let config_trusted = trust::read_config(&project_root)
+                .ok()
+                .flatten()
+                .is_some_and(|c| dirs.store().has_config(&c));
+            let fix = if config_trusted {
+                "run \"mobhook update\""
+            } else {
+                "review the changes and run \"mobhook trust\""
+            };
             let hooks = dirs.hooks_dir();
             let hooks_canon = hooks.canonicalize().unwrap_or(hooks.clone());
             match mgr.local_hooks_path() {
                 Ok(Some(v)) if matches!(v.as_str(), ".mobhook" | "./.mobhook" | ".mobhook/") => issue(
                     &logger,
-                    "core.hooksPath = .mobhook (legacy setup: hooks from any checked-out branch run unverified) -- run \"mobhook update\" to migrate",
+                    &format!("core.hooksPath = .mobhook (legacy setup: hooks from any checked-out branch run unverified) -- {fix} to migrate"),
                 ),
                 Ok(Some(v)) if is_mobhook_hooks_path(&v) && Path::new(&v) != hooks_canon => issue(
                     &logger,
-                    &format!("core.hooksPath = {v} is an outdated or stale mobhook setting -- run \"mobhook update\""),
+                    &format!("core.hooksPath = {v} is an outdated or stale mobhook setting -- {fix}"),
                 ),
                 Ok(_) => {}
                 Err(e) => issue(&logger, &format!("{e:#}")),
@@ -120,7 +131,7 @@ pub fn run() -> Result<()> {
                 Ok(eff) => issue(
                     &logger,
                     &format!(
-                        "git runs hooks from {} instead of {} (core.hooksPath) -- run \"mobhook update\"",
+                        "git runs hooks from {} instead of {} (core.hooksPath) -- {fix}",
                         eff.display(),
                         hooks.display()
                     ),
@@ -129,7 +140,7 @@ pub fn run() -> Result<()> {
             }
 
             if let Some(config) = &config {
-                check_dispatchers(&logger, config, &hooks, &dirs.repo_roots(), &mut issue);
+                check_dispatchers(&logger, config, &hooks, &dirs.repo_roots(), fix, &mut issue);
             }
 
             let store = dirs.store();
@@ -217,6 +228,7 @@ fn check_dispatchers(
     config: &MobhookConfig,
     hooks: &Path,
     repo_roots: &[PathBuf],
+    fix: &str,
     issue: &mut impl FnMut(&Logger, &str),
 ) {
     for (hook_type, hook) in &config.hooks {
@@ -228,9 +240,7 @@ fn check_dispatchers(
         if !is_dispatcher(&content) {
             issue(
                 logger,
-                &format!(
-                    ".git/hooks/{hook_type}: mobhook dispatcher missing -- run \"mobhook update\""
-                ),
+                &format!(".git/hooks/{hook_type}: mobhook dispatcher missing -- {fix}"),
             );
             continue;
         }
@@ -244,9 +254,7 @@ fn check_dispatchers(
         if !intact {
             issue(
                 logger,
-                &format!(
-                    ".git/hooks/{hook_type}: dispatcher was modified -- run \"mobhook update\""
-                ),
+                &format!(".git/hooks/{hook_type}: dispatcher was modified -- {fix}"),
             );
         } else if bin_path
             .as_deref()
@@ -265,7 +273,7 @@ fn check_dispatchers(
             issue(
                 logger,
                 &format!(
-                    ".git/hooks/{hook_type}: points at a missing mobhook binary ({}) -- run \"mobhook update\"",
+                    ".git/hooks/{hook_type}: points at a missing mobhook binary ({}) -- {fix}",
                     review::sanitize(&bin)
                 ),
             );

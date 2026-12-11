@@ -628,25 +628,46 @@ if [ "${{MOBHOOK:-}}" = "0" ]; then
   echo "mobhook: MOBHOOK=0, skipping {hook_type} hook" >&2
   exit 0
 fi
-REPO_TOP=$(pwd -P)
+# Directories a branch can write: this work tree, every linked work tree and
+# the git common dir. A mobhook inside any of them is never used.
+ROOTS=$(pwd -P)
 COMMON_DIR=$(git rev-parse --git-common-dir 2>/dev/null) || COMMON_DIR=
-COMMON_TOP=
 if [ -n "$COMMON_DIR" ]; then
-  case "$COMMON_DIR" in
-    .git|*/.git) COMMON_TOP=$(cd "$COMMON_DIR/.." 2>/dev/null && pwd -P) ;;
-    *) COMMON_TOP=$(cd "$COMMON_DIR" 2>/dev/null && pwd -P) ;;
-  esac
+  c=$(cd -P "$COMMON_DIR" 2>/dev/null && pwd -P) && ROOTS="$ROOTS
+$c"
 fi
+WT_LIST=$(git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')
+set -f
+OLD_IFS="$IFS"; IFS='
+'
+for w in $WT_LIST; do
+  r=$(cd -P "$w" 2>/dev/null && pwd -P) && ROOTS="$ROOTS
+$r"
+done
+IFS="$OLD_IFS"
+set +f
 OLD_FOUND=
-# usable <path>: an executable file outside this repository's work trees.
+# resolve <path>: absolute path with every symlink resolved (portable:
+# readlink without -f, then cd -P for the directory part).
+resolve() {{
+  p=$1; n=0
+  while [ -L "$p" ]; do
+    n=$((n + 1)); [ "$n" -le 40 ] || return 1
+    t=$(readlink "$p") || return 1
+    case "$t" in /*) p=$t ;; *) p=$(dirname "$p")/$t ;; esac
+  done
+  d=$(cd -P "$(dirname "$p")" 2>/dev/null && pwd -P) || return 1
+  printf '%s/%s\n' "$d" "$(basename "$p")"
+}}
+# usable <path>: an executable file that, fully resolved, lies outside ROOTS.
 usable() {{
-  [ -f "$1" ] && [ -x "$1" ] || return 1
-  cdir=$(cd "$(dirname "$1")" 2>/dev/null && pwd -P) || return 1
-  case "$cdir/" in "$REPO_TOP"/*) return 1 ;; esac
-  if [ -n "$COMMON_TOP" ]; then
-    case "$cdir/" in "$COMMON_TOP"/*) return 1 ;; esac
-  fi
-  return 0
+  r=$(resolve "$1") || return 1
+  [ -f "$r" ] && [ -x "$r" ] || return 1
+  if printf '%s\n' "$ROOTS" | while IFS= read -r root; do
+    [ -n "$root" ] || continue
+    case "$r" in "$root"/*) exit 1 ;; esac
+  done; then return 0; fi
+  return 1
 }}
 # new_enough <path>: mobhook >= 0.5.0 (has hook-run).
 new_enough() {{
