@@ -174,9 +174,14 @@ for a in "$@"; do
 done
 [ "${#targets[@]}" -gt 0 ] || targets=(.)
 echo "mobsfscan-files: $(ls -A "${targets[@]}" | tr '\n' ' ')" >> "${STUB_LOG:-/dev/null}"
-if [ -n "${STUB_MS_FIND:-}" ] && grep -rqF -- "$STUB_MS_FIND" "${targets[@]}"; then
-    echo '{"results":{"marker_rule":{"metadata":{"severity":"WARNING"},"files":[{"file_path":"x","match_lines":[1]}]}},"errors":[]}'
-    exit 0
+echo "mobsfscan-tmpdir: ${TMPDIR:-unset}" >> "${STUB_LOG:-/dev/null}"
+if [ -n "${STUB_MS_FIND:-}" ]; then
+    # one finding per matching file, like the real scanner
+    files="$(grep -rlF -- "$STUB_MS_FIND" "${targets[@]}" | jq -R . | jq -s 'map({file_path: ., match_lines: [1]})')"
+    if [ "$files" != "[]" ]; then
+        printf '{"results":{"marker_rule":{"metadata":{"severity":"WARNING"},"files":%s}},"errors":[]}\n' "$files"
+        exit 0
+    fi
 fi
 if [ "${STUB_MS_ABS:-0}" = 1 ]; then
     # older mobsfscan: absolute file paths
@@ -1235,6 +1240,7 @@ assert_contains "#a ci: mobsfscan runs with SEMGREP_ENABLE_VERSION_CHECK=0 / SEM
 assert_contains "#a ci: semgrep --version check runs without the update check" "$STUB_LOG" "semgrep --version SEMGREP_ENABLE_VERSION_CHECK=0 SEMGREP_SEND_METRICS=off"
 new_case ia_local
 run_local
+assert_contains "#R4h local: mobsfscan/semgrep TMPDIR is inside the private work dir" "$STUB_LOG" "mobsfscan-tmpdir: $CASE_TMP/mobhook-security."
 assert_contains "#a local: mobsfscan runs without the update check/metrics" "$STUB_LOG" "mobsfscan-env: SEMGREP_ENABLE_VERSION_CHECK=0 SEMGREP_SEND_METRICS=off PYTHONSAFEPATH=1"
 
 section "#info-b local report paths: export-dir prefixes stripped (older mobsfscan)"
@@ -1259,13 +1265,23 @@ printf '\060\202\003\001\060\202\002\351%s' "$(rnd 40)" > "$PROJ/cert.der"
 printf '\060\202\004\275\002\001\000\060%s' "$(rnd 40)" > "$PROJ/pkcs8.der"
 printf '\060\202\003\001\060\202\002\351%s' "$(rnd 40)" | base64 > "$PROJ/cert_b64"
 for f in release.jks.zip upload.keystore.bak key.p12.gz a.jks.old b.pfx.orig; do echo bin > "$PROJ/$f"; done
+# every DER long-form length (1-4 bytes) of a PKCS#12 header; one negative
+printf '\060\201\372\002\001\003%s' "$(rnd 40)" > "$PROJ/p12_81.bin"
+printf '\060\203\001\040\045\002\001\003%s' "$(rnd 40)" > "$PROJ/p12_83.bin"
+printf '\060\204\000\001\040\045\002\001\003%s' "$(rnd 40)" > "$PROJ/p12_84.bin"
+printf '\060\203\001\040\045\002\001\003%s' "$(rnd 40)" | base64 > "$PROJ/p12_83_b64"
+printf '\060\203\001\040\045\002\001\000%s' "$(rnd 40)" > "$PROJ/v0_83.der"
+# a keystore over the 1 MiB full-read cap: still checked (first 64 bytes)
+{ printf '\376\355\376\355\000\000\000\002'; head -c 1200000 /dev/zero; } > "$PROJ/huge.bin"
 gitc "$PROJ" add -A && gitc "$PROJ" commit -qm keys
 run_ci
 for f in "upload_key.bin (PKCS#12 keystore)" "release_key (base64 Java KeyStore)" "jceks_key (base64 JCEKS keystore)" \
-         "key_b64 (base64 PKCS#12 keystore)" release.jks.zip upload.keystore.bak key.p12.gz a.jks.old b.pfx.orig; do
+         "key_b64 (base64 PKCS#12 keystore)" release.jks.zip upload.keystore.bak key.p12.gz a.jks.old b.pfx.orig \
+         "p12_81.bin (PKCS#12 keystore)" "p12_83.bin (PKCS#12 keystore)" "p12_84.bin (PKCS#12 keystore)" \
+         "p12_83_b64 (base64 PKCS#12 keystore)" "huge.bin (Java KeyStore)"; do
     if jq -e --arg f "$f" 'index($f) != null' "$PROJ/.hook-reports/signing-files.json" >/dev/null; then ok "#F2 detected: $f"; else bad "#F2 detected: $f"; fi
 done
-for f in cert.der pkcs8.der cert_b64; do
+for f in cert.der pkcs8.der cert_b64 v0_83.der; do
     if jq -e --arg f "$f" 'map(startswith($f)) | any' "$PROJ/.hook-reports/signing-files.json" >/dev/null; then bad "#F2 not flagged: $f"; else ok "#F2 not flagged: $f"; fi
 done
 new_case f2_local
@@ -1285,6 +1301,25 @@ if command -v openssl >/dev/null 2>&1; then
         assert_contains "#F2 a real openssl PKCS#12 file under another name is detected" "$PROJ/.hook-reports/signing-files.json" "notes.dat (PKCS#12 keystore)"
     else
         skip "#F2 real PKCS#12" "openssl could not create one"
+    fi
+    new_case r4_real_big_p12
+    ( cd "$CASE_DIR" && openssl req -x509 -newkey rsa:2048 -nodes -keyout k.pem -out c.pem -days 1 -subj /CN=leaf >/dev/null 2>&1
+      : > chain.pem
+      for i in $(seq 1 100); do
+          if openssl req -x509 -key k.pem -out "ca$i.pem" -days 1 -subj "/CN=chain-$i" >/dev/null 2>&1; then
+              cat "ca$i.pem" >> chain.pem
+          fi
+      done
+      openssl pkcs12 -export -inkey k.pem -in c.pem -certfile chain.pem -out "$PROJ/bundle.dat" -passout pass:"$(rnd 12)" >/dev/null 2>&1 )
+    if [ -s "$PROJ/bundle.dat" ] && [ "$(wc -c < "$PROJ/bundle.dat")" -gt 65536 ]; then
+        assert_eq "#R4 the generated PKCS#12 uses the 3-byte DER length (30 83)" "3083" "$(head -c 2 "$PROJ/bundle.dat" | od -An -tx1 | tr -d ' \n')"
+        base64 < "$PROJ/bundle.dat" > "$PROJ/bundle.txt.dat"
+        gitc "$PROJ" add -A && gitc "$PROJ" commit -qm bigp12
+        run_ci
+        assert_contains "#R4 >64 KiB PKCS#12 (30 83) detected" "$PROJ/.hook-reports/signing-files.json" "bundle.dat (PKCS#12 keystore)"
+        assert_contains "#R4 >64 KiB PKCS#12, base64, detected" "$PROJ/.hook-reports/signing-files.json" "bundle.txt.dat (base64 PKCS#12 keystore)"
+    else
+        skip "#R4 large PKCS#12" "openssl could not create a >64 KiB PKCS#12"
     fi
 else
     skip "#F2 real PKCS#12" "openssl not installed"
@@ -1320,10 +1355,21 @@ gitc "$PROJ" -c core.precomposeunicode=false commit -qm collide
 gitc "$PROJ" update-ref refs/remotes/origin/main "$(git -C "$PROJ" rev-parse HEAD)"
 run_ci STUB_MS_FIND=CASE_MARKER_UPPER
 assert_contains "#F3 ci: case and NFC/NFD collisions detected" "$OUT" "4 path(s) collide"
-assert_eq "#F3 ci: the case-colliding file reaches mobsfscan" "1" "$(jq -r .mobsfscan.issues "$SUM")"
+assert_eq "#F3/#R4c ci: the case-colliding file reaches mobsfscan exactly once" "1" "$(jq -r .mobsfscan.issues "$SUM")"
+assert_eq "#R4c ci: reported at its real (correct-case) path" "lib/Config.dart" "$(jq -r '.results[].files[].file_path' "$PROJ/.hook-reports/mobsfscan-report.json")"
 assert_eq "#F3 ci: gitleaks scans the tree plus every colliding path separately" "5" "$(grep -c '^gitleaks dir ' "$STUB_LOG" | tr -d ' ')"
+assert_contains "#R4h ci: mobsfscan/semgrep TMPDIR is inside the private work dir" "$STUB_LOG" "mobsfscan-tmpdir: $CASE_TMP/mobhook-ci-security."
 run_ci STUB_MS_FIND=NFC_MARKER
 assert_eq "#F3 ci: the NFC/NFD-colliding file reaches mobsfscan" "1" "$(jq -r .mobsfscan.issues "$SUM")"
+
+new_case r4c_both
+add_blob_path "lib/Config.dart" "DUP_MARKER upper"
+add_blob_path "lib/config.dart" "DUP_MARKER lower"
+gitc "$PROJ" commit -qm collide
+run_ci STUB_MS_FIND=DUP_MARKER
+assert_eq "#R4c ci: two colliding files with findings => exactly 2 findings (no duplicates, any FS)" "2" "$(jq -r .mobsfscan.issues "$SUM")"
+assert_eq "#R4c ci: each at its exact path" "lib/Config.dart,lib/config.dart" \
+    "$(jq -r '[.results[].files[].file_path] | sort | join(",")' "$PROJ/.hook-reports/mobsfscan-report.json")"
 
 section "#F4 fallback exporter handles paths starting with '-'"
 new_case f4_dash
@@ -1671,6 +1717,8 @@ else
     else
         bad "#F3 e2e ci: found by the tree scan at its real path"
     fi
+    assert_eq "#R4c e2e ci: the colliding secret is reported once (no duplicate from the main export)" "1" \
+        "$(jq '[.[] | select(.ScanScope == "tree")] | length' "$PROJ/.hook-reports/gitleaks-report.json")"
 
     # ─── Round 2 regressions with the real gitleaks ───
     section "Real gitleaks e2e: round 2 (#B2 #B3 #B5 #B6 #B7)"
@@ -1697,6 +1745,8 @@ Signed-off-by: Other Fake <other.fake@example.invalid>"
     echo "refs/tags/leaked-tree $(git -C "$PROJ" rev-parse leaked-tree) refs/tags/leaked-tree $ZERO_SHA" > "$PUSH"
     run_local
     assert_eq "#B7 e2e: annotated tag pointing at a tree with a secret => exit 1" "1" "$RC"
+    assert_contains "#R4g e2e: finding in a pushed tree names the tree" "$OUT" "(tree $TREE)"
+    assert_not_contains "#R4g e2e: no empty '(commit )' label" "$OUT" "(commit )"
     assert_not_contains "#B7 e2e: no token in console" "$OUT" "$FAKE_BODY"
 
     e2e_case e2e_b3_octopus
