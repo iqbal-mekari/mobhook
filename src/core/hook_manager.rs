@@ -9,7 +9,9 @@ use std::process::Command;
 use super::config::{HookEntry, HookMode, MobhookConfig};
 use super::logger::Logger;
 use super::preset::{ensure_real_dir, install_preset_files, write_atomic, Preset};
-use super::trust::{self, dispatcher_script, Diff, GitDirs, RecordMode, HOOKS_DIR_NAME};
+use super::trust::{
+    self, dispatcher_script, is_dispatcher, GitDirs, RecordInputs, Recorded, HOOKS_DIR_NAME,
+};
 use super::validate::{ensure_path_component, is_supported_hook_type};
 
 /// Deepest directory level copied when rebuilding .mobhook/.
@@ -37,13 +39,15 @@ pub struct RunReport {
     pub from_remote: Vec<String>,
     /// Preset scripts left unchanged because remote rules were not available.
     pub kept: Vec<String>,
+    /// Preset config files replaced because they were an unmodified older
+    /// bundled version.
+    pub upgraded: Vec<String>,
 }
 
-/// Result of `apply`: the regeneration plus the paths still awaiting `mobhook trust`.
+/// Result of `apply`: the regeneration plus what still awaits `mobhook trust`.
 pub struct Applied {
     pub report: RunReport,
-    pub pending: Diff,
-    pub bootstrapped: bool,
+    pub recorded: Recorded,
 }
 
 pub struct HookManager<'a> {
@@ -97,10 +101,11 @@ impl<'a> HookManager<'a> {
         Ok(())
     }
 
-    /// One-time git setup: point core.hooksPath at the dispatchers and update .gitignore.
+    /// One-time git setup: make git use its default hooks dir and update .gitignore.
     pub fn setup(&self) -> Result<()> {
         self.validate_git_repo()?;
-        self.set_hooks_path()?;
+        let dirs = GitDirs::locate(&self.project_root)?;
+        self.fix_hooks_path(&dirs)?;
         self.ensure_gitignore_entry(".hook-reports/")?;
         self.remove_gitignore_entry(".mobhook/")?;
         Ok(())
@@ -210,6 +215,12 @@ impl<'a> HookManager<'a> {
             report
                 .kept
                 .extend(r.kept.iter().map(|f| format!("{prefix}{f}")));
+            for f in &r.upgraded {
+                self.log_success(&format!(
+                    "Replaced outdated bundled .mobhook/{name}/{f} with the current default (it was never customised)"
+                ));
+                report.upgraded.push(format!("{prefix}{f}"));
+            }
             if !present {
                 self.log_success(&format!("Installed preset '{name}/' to .mobhook/"));
             }
@@ -284,50 +295,79 @@ impl<'a> HookManager<'a> {
         Ok(())
     }
 
-    /// Point core.hooksPath at the dispatchers and write one per configured hook type.
+    /// Make git use its default hooks dir and install one dispatcher per
+    /// configured hook type there. Also repairs a stale or legacy setup.
     pub fn activate(&self, config: &MobhookConfig) -> Result<()> {
-        self.set_hooks_path()?;
-        self.write_dispatchers(config)
-    }
-
-    /// True when core.hooksPath already points at this repository's dispatchers.
-    pub fn uses_dispatchers(&self) -> Result<bool> {
         let dirs = GitDirs::locate(&self.project_root)?;
-        let target = dirs.dispatcher_dir();
-        Ok(self
-            .local_hooks_path()?
-            .is_some_and(|v| Path::new(&v) == target))
+        self.fix_hooks_path(&dirs)?;
+        self.install_dispatchers(&dirs, config)?;
+        let legacy = dirs.legacy_dispatcher_dir();
+        if legacy.is_dir() {
+            fs::remove_dir_all(&legacy).ok();
+        }
+        Ok(())
     }
 
-    /// Regenerate, activate the dispatchers and record what mobhook wrote as
-    /// trusted. Content mobhook did not write (custom steps, remote rules)
-    /// stays untrusted until `mobhook trust`, except on first setup or when
-    /// migrating from `core.hooksPath=.mobhook`, where hooks already ran
-    /// unverified and the current tree becomes the baseline.
+    /// True when mobhook has been set up in this repository before (state
+    /// dir, a dispatcher, or a mobhook-managed core.hooksPath).
+    pub fn is_installed(&self) -> Result<bool> {
+        let dirs = GitDirs::locate(&self.project_root)?;
+        if dirs.state_dir().exists() {
+            return Ok(true);
+        }
+        if self
+            .local_hooks_path()?
+            .is_some_and(|v| is_mobhook_hooks_path(&v))
+        {
+            return Ok(true);
+        }
+        Ok(crate::core::validate::SUPPORTED_HOOK_TYPES
+            .iter()
+            .any(|t| fs::read(dirs.hooks_dir().join(t)).is_ok_and(|c| is_dispatcher(&c))))
+    }
+
+    /// Detect and repair a stale setup (moved repo, legacy core.hooksPath,
+    /// missing or outdated dispatchers) when mobhook is installed.
+    pub fn repair(&self, config: &MobhookConfig) -> Result<()> {
+        if self.is_installed()? {
+            self.activate(config)?;
+        }
+        Ok(())
+    }
+
+    /// Regenerate, activate the dispatchers and record trust: mobhook's own
+    /// output is trusted only when the mobhook.yaml it was generated from is
+    /// trusted and every other file matches the last trusted state.
     pub fn apply(
         &self,
         config: &MobhookConfig,
         presets: &[Box<dyn Preset>],
         source: &PresetSource,
+        config_authored: bool,
     ) -> Result<Applied> {
-        let bootstrapped = !self.uses_dispatchers()?;
+        let dirs = GitDirs::locate(&self.project_root)?;
+        let store = dirs.store();
+        store.import_legacy()?;
+        let pre = trust::scan(&self.project_root)?;
+        let base =
+            (pre.untrusted.is_empty() && store.has_tree(&pre.entries)).then_some(pre.entries);
+
         let report = self.run_with(config, presets, source)?;
         self.activate(config)?;
-        let mode = if bootstrapped {
-            RecordMode::Bootstrap
-        } else {
-            RecordMode::Merge
-        };
-        let pending = trust::record(&self.project_root, &report.written, &report.removed, mode)?;
-        Ok(Applied {
-            report,
-            pending,
-            bootstrapped,
-        })
+        let recorded = trust::record(
+            &self.project_root,
+            RecordInputs {
+                written: &report.written,
+                reads_config: true,
+                config_authored,
+                base,
+            },
+        )?;
+        Ok(Applied { report, recorded })
     }
 
-    /// Remove .mobhook/, the dispatchers and the trust manifest, and restore
-    /// the core.hooksPath that was set before mobhook (if any).
+    /// Remove .mobhook/, the dispatchers and all mobhook state, restoring any
+    /// hook files and core.hooksPath that existed before mobhook.
     pub fn uninstall(&self) -> Result<()> {
         self.validate_git_repo()?;
 
@@ -344,25 +384,35 @@ impl<'a> HookManager<'a> {
             Err(_) => self.log_warn(".mobhook/ not found -- nothing to remove"),
         }
 
-        self.unset_hooks_path()?;
-
         let dirs = GitDirs::locate(&self.project_root)?;
-        let dispatchers = dirs.dispatcher_dir();
-        if dispatchers.exists() {
-            fs::remove_dir_all(&dispatchers)
-                .with_context(|| format!("Failed to remove {}", dispatchers.display()))?;
-        }
-        for file in [dirs.previous_hooks_path_file(), dirs.manifest_path()] {
-            if file.exists() {
-                fs::remove_file(&file)
-                    .with_context(|| format!("Failed to remove {}", file.display()))?;
+        let backups = dirs.backup_hooks_dir();
+        for hook_type in crate::core::validate::SUPPORTED_HOOK_TYPES {
+            let path = dirs.hooks_dir().join(hook_type);
+            if fs::read(&path).is_ok_and(|c| is_dispatcher(&c)) {
+                fs::remove_file(&path)
+                    .with_context(|| format!("Failed to remove {}", path.display()))?;
+            }
+            let backup = backups.join(hook_type);
+            if fs::symlink_metadata(&backup).is_ok() && fs::symlink_metadata(&path).is_err() {
+                fs::rename(&backup, &path)
+                    .with_context(|| format!("Failed to restore {}", path.display()))?;
+                self.log_success(&format!("Restored your previous .git/hooks/{hook_type}"));
             }
         }
-        for dir in [
-            dirs.common_dir.join("mobhook"),
-            dirs.git_dir.join("mobhook"),
-        ] {
-            fs::remove_dir(dir).ok();
+        self.log_success("Removed the hook dispatchers");
+
+        self.restore_hooks_path(&dirs)?;
+
+        let state = dirs.state_dir();
+        if state.exists() {
+            fs::remove_dir_all(&state)
+                .with_context(|| format!("Failed to remove {}", state.display()))?;
+        }
+        fs::remove_dir_all(dirs.worktree_state_dir()).ok();
+        if let Ok(worktrees) = fs::read_dir(dirs.common_dir.join("worktrees")) {
+            for wt in worktrees.flatten() {
+                fs::remove_dir_all(wt.path().join("mobhook")).ok();
+            }
         }
         Ok(())
     }
@@ -490,7 +540,9 @@ impl<'a> HookManager<'a> {
         let out = self.git(&["config", "--local", "--get", "core.hooksPath"])?;
         match out.status.code() {
             Some(0) => Ok(Some(
-                String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                String::from_utf8_lossy(&out.stdout)
+                    .trim_end_matches('\n')
+                    .to_string(),
             )),
             Some(1) => Ok(None),
             _ => anyhow::bail!(
@@ -500,112 +552,181 @@ impl<'a> HookManager<'a> {
         }
     }
 
-    fn set_hooks_path(&self) -> Result<()> {
-        let dirs = GitDirs::locate(&self.project_root)?;
-        let target = dirs.dispatcher_dir();
-        ensure_real_dir(&target)?;
-        let target_str = target
-            .to_str()
-            .context("Git directory path is not valid UTF-8")?
-            .to_string();
+    fn git_config_set(&self, value: Option<&str>) -> Result<()> {
+        let out = match value {
+            Some(v) => self.git(&["config", "--local", "core.hooksPath", v])?,
+            None => self.git(&["config", "--local", "--unset", "core.hooksPath"])?,
+        };
+        // 5 = tried to unset a value that does not exist.
+        if !out.status.success() && !(value.is_none() && out.status.code() == Some(5)) {
+            anyhow::bail!(
+                "Failed to update core.hooksPath: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
+    }
+
+    /// The hooks directory git will actually use (honours core.hooksPath from
+    /// any config scope).
+    pub fn effective_hooks_dir(&self) -> Result<PathBuf> {
+        use std::os::unix::ffi::OsStringExt;
+        let out = self.git(&["rev-parse", "--git-path", "hooks"])?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "git rev-parse --git-path hooks failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let mut bytes = out.stdout;
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+        }
+        let path = PathBuf::from(std::ffi::OsString::from_vec(bytes));
+        let path = if path.is_absolute() {
+            path
+        } else {
+            self.project_root.join(path)
+        };
+        Ok(path.canonicalize().unwrap_or(path))
+    }
+
+    /// True when `value` (a local core.hooksPath) was set by mobhook.
+    fn is_ours(&self, dirs: &GitDirs, value: &str) -> bool {
+        let p = Path::new(value);
+        is_mobhook_hooks_path(value)
+            || (dirs.hooks_path_override_file().exists()
+                && p.is_absolute()
+                && p.file_name().is_some_and(|n| n == "hooks")
+                && p.parent()
+                    .and_then(|d| d.file_name())
+                    .is_some_and(|n| n.to_string_lossy().ends_with(".git")))
+    }
+
+    /// Leave core.hooksPath unset so git uses <git-common-dir>/hooks, which
+    /// survives moving the checkout. Migrates mobhook's own earlier settings
+    /// (`.mobhook`, the 0.5.0-rc.1 absolute dispatcher dir); a foreign value
+    /// is saved and restored by `mobhook remove`. Only when a global or system
+    /// core.hooksPath would override the default dir is a local absolute
+    /// value set (repaired by every mobhook command if the repo moves).
+    fn fix_hooks_path(&self, dirs: &GitDirs) -> Result<()> {
+        let hooks = dirs.hooks_dir();
+        ensure_real_dir(&hooks)?;
+        let hooks_canon = hooks.canonicalize().unwrap_or(hooks.clone());
 
         match self.local_hooks_path()? {
-            Some(v) if v == target_str => return Ok(()),
-            Some(v) if is_mobhook_hooks_path(&v) => {
-                self.log_info(&format!(
-                    "Migrating core.hooksPath from {v} to mobhook's verified dispatchers"
-                ));
+            Some(v) if self.is_ours(dirs, &v) => {
+                if Path::new(&v) != hooks_canon {
+                    self.git_config_set(None)?;
+                    self.log_info(&format!(
+                        "Migrated hooks: removed core.hooksPath={v}; git now runs mobhook's dispatchers from {}",
+                        hooks.display()
+                    ));
+                }
             }
             Some(v) => {
-                self.log_warn(&format!(
-                    "core.hooksPath was {v:?}; mobhook replaces it. The previous value is saved and restored by \"mobhook remove\"."
-                ));
                 let file = dirs.previous_hooks_path_file();
-                let mut tmp = tempfile::NamedTempFile::new_in(file.parent().unwrap())?;
+                fs::create_dir_all(dirs.state_dir())?;
+                let mut tmp = tempfile::NamedTempFile::new_in(dirs.state_dir())?;
                 tmp.write_all(v.as_bytes())?;
                 tmp.persist(&file)
                     .with_context(|| format!("Failed to write {}", file.display()))?;
+                self.git_config_set(None)?;
+                self.log_warn(&format!(
+                    "core.hooksPath was {v:?}; mobhook unset it so git runs its verified dispatchers. The previous value is saved and restored by \"mobhook remove\"."
+                ));
             }
             None => {}
         }
 
-        let out = self.git(&["config", "--local", "core.hooksPath", &target_str])?;
-        if !out.status.success() {
-            anyhow::bail!(
-                "Failed to set core.hooksPath: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
+        if self.effective_hooks_dir()? != hooks_canon {
+            let target = hooks_canon
+                .to_str()
+                .context("Git directory path is not valid UTF-8")?
+                .to_string();
+            fs::create_dir_all(dirs.state_dir())?;
+            fs::write(dirs.hooks_path_override_file(), "")?;
+            self.git_config_set(Some(&target))?;
+            self.log_warn(&format!(
+                "A global/system core.hooksPath overrides .git/hooks; mobhook set a local core.hooksPath={target}. If you move this repository, run any mobhook command to repair it."
+            ));
         }
-        self.log_success(&format!("Set core.hooksPath to {target_str}"));
         Ok(())
     }
 
-    fn write_dispatchers(&self, config: &MobhookConfig) -> Result<()> {
-        let dirs = GitDirs::locate(&self.project_root)?;
-        let dir = dirs.dispatcher_dir();
+    /// Write a dispatcher for each configured hook type into git's hooks dir,
+    /// backing up any existing non-mobhook hook file, and remove dispatchers
+    /// (restoring backups) for hook types no longer configured.
+    fn install_dispatchers(&self, dirs: &GitDirs, config: &MobhookConfig) -> Result<()> {
+        let dir = dirs.hooks_dir();
         ensure_real_dir(&dir)?;
+        let backups = dirs.backup_hooks_dir();
         let configured: BTreeSet<&str> = config
             .hooks
             .iter()
             .filter(|(_, h)| !h.order.is_empty())
             .map(|(t, _)| t.as_str())
             .collect();
-        for entry in fs::read_dir(&dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if !configured.contains(name.to_str().unwrap_or("")) {
-                let p = entry.path();
-                if entry.file_type()?.is_dir() {
-                    fs::remove_dir_all(&p)?;
-                } else {
-                    fs::remove_file(&p)?;
+        let bin = trust::stable_binary_path();
+
+        for hook_type in crate::core::validate::SUPPORTED_HOOK_TYPES {
+            let path = dir.join(hook_type);
+            let meta = fs::symlink_metadata(&path).ok();
+            let ours = meta.as_ref().is_some_and(|m| m.file_type().is_file())
+                && fs::read(&path).is_ok_and(|c| is_dispatcher(&c));
+            if configured.contains(hook_type) {
+                if meta.is_some() && !ours {
+                    let backup = backups.join(hook_type);
+                    if fs::symlink_metadata(&backup).is_ok() {
+                        anyhow::bail!(
+                            "{} exists and a backup of an earlier hook is already at {}; move one of them away and retry",
+                            path.display(),
+                            backup.display()
+                        );
+                    }
+                    ensure_real_dir(&backups)?;
+                    fs::rename(&path, &backup)
+                        .with_context(|| format!("Failed to back up {}", path.display()))?;
+                    self.log_warn(&format!(
+                        "Moved your existing .git/hooks/{hook_type} to {} (it no longer runs; \"mobhook remove\" restores it)",
+                        backup.display()
+                    ));
+                }
+                let script = dispatcher_script(hook_type, bin.as_deref());
+                let current = fs::read(&path).ok();
+                if current.as_deref() != Some(script.as_bytes()) {
+                    write_atomic(&dir, hook_type, script.as_bytes(), true)?;
+                    self.log_success(&format!("Installed dispatcher .git/hooks/{hook_type}"));
+                }
+            } else if ours {
+                fs::remove_file(&path)?;
+                let backup = backups.join(hook_type);
+                if fs::symlink_metadata(&backup).is_ok() {
+                    fs::rename(&backup, &path)?;
                 }
             }
-        }
-        for hook_type in configured {
-            if !is_supported_hook_type(hook_type) {
-                anyhow::bail!("Unsupported hook type {hook_type:?}");
-            }
-            write_atomic(
-                &dir,
-                hook_type,
-                dispatcher_script(hook_type).as_bytes(),
-                true,
-            )?;
         }
         Ok(())
     }
 
-    fn unset_hooks_path(&self) -> Result<()> {
-        let current = match self.local_hooks_path()? {
-            Some(v) => v,
-            None => return Ok(()),
-        };
-        let dirs = GitDirs::locate(&self.project_root)?;
-        let ours = Path::new(&current) == dirs.dispatcher_dir() || is_mobhook_hooks_path(&current);
-        if !ours {
-            self.log_warn(&format!(
-                "core.hooksPath is {current:?}, which mobhook does not manage -- leaving it unchanged"
-            ));
-            return Ok(());
+    fn restore_hooks_path(&self, dirs: &GitDirs) -> Result<()> {
+        if let Some(v) = self.local_hooks_path()? {
+            if self.is_ours(dirs, &v) {
+                self.git_config_set(None)?;
+            } else {
+                self.log_warn(&format!(
+                    "core.hooksPath is {v:?}, which mobhook does not manage -- leaving it unchanged"
+                ));
+                return Ok(());
+            }
         }
         let previous = fs::read_to_string(dirs.previous_hooks_path_file())
             .ok()
-            .map(|s| s.trim().to_string())
+            .map(|s| s.trim_end_matches('\n').to_string())
             .filter(|s| !s.is_empty());
-        let out = match &previous {
-            Some(prev) => self.git(&["config", "--local", "core.hooksPath", prev])?,
-            None => self.git(&["config", "--local", "--unset", "core.hooksPath"])?,
-        };
-        if !out.status.success() {
-            anyhow::bail!(
-                "Failed to restore core.hooksPath: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
-        match previous {
-            Some(prev) => self.log_success(&format!("Restored core.hooksPath to {prev}")),
-            None => self.log_success("Restored default git hooks path"),
+        if let Some(prev) = previous {
+            self.git_config_set(Some(&prev))?;
+            self.log_success(&format!("Restored core.hooksPath to {prev}"));
         }
         Ok(())
     }

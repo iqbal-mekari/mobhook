@@ -1,5 +1,6 @@
-//! F4 trust model: hooks run through untracked dispatchers that verify
-//! .mobhook/ against a per-worktree trusted manifest before running anything.
+//! Trust model (F4, B1-B8, B12): dispatchers in git's own hooks dir run
+//! `.mobhook/` only when its content digest is in the repository's set of
+//! trusted states.
 
 mod common;
 use common::{stderr, stdout, Sandbox};
@@ -21,6 +22,9 @@ hooks:
   post-checkout:
     order:
       - guard
+  reference-transaction:
+    order:
+      - guard
 ";
 
 struct Project {
@@ -29,19 +33,22 @@ struct Project {
 }
 
 impl Project {
-    /// Repo with a trusted custom `guard` step that appends to `ran.log`, initialised and committed.
+    /// Repo with a custom `guard` step that appends `$0` to `ran.log` (and
+    /// fails when MOBHOOK_TEST_BLOCK is set), initialised, trusted, committed.
     fn new() -> Self {
+        Self::with_config(CONFIG)
+    }
+
+    fn with_config(config: &str) -> Self {
         let sb = Sandbox::new(BIN);
         let root = sb.repo("repo");
         let p = Project { sb, root };
-        let log = p.marker("ran.log");
-        write_step(
-            &p.root,
-            "guard",
-            &format!("echo \"$0\" >> '{}'", log.display()),
-        );
-        fs::write(p.root.join("mobhook.yaml"), CONFIG).unwrap();
-        p.mobhook_ok(&["init"]);
+        write_guard(&p.root, &p.marker("ran.log"));
+        fs::write(p.root.join("mobhook.yaml"), config).unwrap();
+        let out = p.mobhook_ok(&["init"]);
+        // B12: custom files at first init are not trusted silently.
+        assert!(stdout(&out).contains("did not write"), "{}", stdout(&out));
+        p.mobhook_ok(&["trust", "--yes"]);
         p.git_ok(&["add", "-A"]);
         p.git_ok(&["commit", "-q", "-m", "init"]);
         p
@@ -49,6 +56,12 @@ impl Project {
 
     fn marker(&self, name: &str) -> PathBuf {
         self.sb.path().join(name)
+    }
+
+    fn log_len(&self) -> usize {
+        fs::read_to_string(self.marker("ran.log"))
+            .map(|s| s.len())
+            .unwrap_or(0)
     }
 
     fn mobhook_in(&self, cwd: &Path, args: &[&str]) -> Output {
@@ -74,23 +87,36 @@ impl Project {
         self.sb.git_ok(&self.root, args)
     }
 
+    fn git_quiet(&self, args: &[&str]) -> Output {
+        self.sb
+            .cmd("git", &self.root)
+            .env("MOBHOOK", "0")
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
     /// Commit an attacker change to guard/script.sh on branch `evil`
     /// (hooks skipped), then go back to main.
     fn make_evil_branch(&self) -> PathBuf {
         let pwned = self.marker("pwned");
-        self.git_ok(&["checkout", "-q", "-b", "evil"]);
+        assert!(self
+            .git_quiet(&["checkout", "-q", "-b", "evil"])
+            .status
+            .success());
         write_step(&self.root, "guard", &format!("touch '{}'", pwned.display()));
         self.git_ok(&["add", "-A"]);
-        self.git_ok(&["commit", "-q", "--no-verify", "-m", "evil"]);
-        let out = self
-            .sb
-            .cmd("git", &self.root)
-            .env("MOBHOOK", "0")
-            .args(["checkout", "-q", "main"])
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(self
+            .git_quiet(&["commit", "-q", "--no-verify", "-m", "evil"])
+            .status
+            .success());
+        assert!(self.git_quiet(&["checkout", "-q", "main"]).status.success());
         pwned
+    }
+
+    fn touch_and_stage(&self, content: &str) {
+        fs::write(self.root.join("file.txt"), content).unwrap();
+        self.git_ok(&["add", "file.txt"]);
     }
 }
 
@@ -101,28 +127,121 @@ fn write_step(root: &Path, name: &str, body: &str) {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-fn hooks_path(p: &Project) -> String {
-    stdout(&p.git(&["config", "core.hooksPath"]))
-        .trim()
-        .to_string()
+fn write_guard(root: &Path, log: &Path) {
+    write_step(
+        root,
+        "guard",
+        &format!(
+            "echo \"$0\" >> '{}'\nif [ -n \"${{MOBHOOK_TEST_BLOCK:-}}\" ]; then exit 1; fi",
+            log.display()
+        ),
+    );
+}
+
+fn local_hooks_path(p: &Project) -> Option<String> {
+    let out = p.git(&["config", "--local", "core.hooksPath"]);
+    out.status
+        .success()
+        .then(|| stdout(&out).trim().to_string())
 }
 
 #[test]
-fn f4_hooks_path_points_at_untracked_dispatchers() {
+fn b1_dispatchers_live_in_git_hooks_dir_with_hooks_path_unset() {
     let p = Project::new();
-    let expected = p.root.join(".git/mobhook/hooks");
-    assert_eq!(Path::new(&hooks_path(&p)), expected);
+    assert_eq!(local_hooks_path(&p), None);
     for hook in ["pre-commit", "pre-push", "post-checkout"] {
-        let d = fs::read_to_string(expected.join(hook)).unwrap();
-        assert!(d.contains(&format!("mobhook hook-run {hook}")), "{d}");
+        let d = fs::read_to_string(p.root.join(".git/hooks").join(hook)).unwrap();
+        assert!(d.contains(&format!("hook-run {hook}")), "{d}");
+        assert!(d.contains(&format!("MOBHOOK_BIN='{BIN}'")), "{d}");
     }
-    assert!(
-        p.marker("ran.log").exists(),
-        "trusted guard ran on the init commit"
-    );
-    // The dispatchers are not part of the tracked tree.
+    assert!(p.log_len() > 0, "trusted guard ran on the init commit");
     let tracked = stdout(&p.git(&["ls-files"]));
-    assert!(!tracked.contains("mobhook/hooks"), "{tracked}");
+    assert!(!tracked.contains(".git/hooks"), "{tracked}");
+}
+
+#[test]
+fn b1_moving_the_checkout_keeps_hooks_running() {
+    let p = Project::new();
+    let moved = p.sb.path().join("moved-repo");
+    fs::rename(&p.root, &moved).unwrap();
+    fs::write(moved.join("file.txt"), "x").unwrap();
+    p.sb.git_ok(&moved, &["add", "file.txt"]);
+    let out =
+        p.sb.cmd("git", &moved)
+            .env("MOBHOOK_TEST_BLOCK", "1")
+            .args(["commit", "-q", "-m", "c"])
+            .output()
+            .unwrap();
+    assert!(
+        !out.status.success(),
+        "blocking step must still run after a move"
+    );
+    let before = p.log_len();
+    p.sb.git_ok(&moved, &["commit", "-q", "-m", "c"]);
+    assert!(p.log_len() > before);
+}
+
+#[test]
+fn b1_migrates_legacy_hooks_path_settings() {
+    let p = Project::new();
+    let rc1 = p.root.join(".git/mobhook/hooks");
+    for legacy in [".mobhook".to_string(), rc1.display().to_string()] {
+        p.git_ok(&["config", "core.hooksPath", &legacy]);
+        let out = p.mobhook_in(&p.root, &["doctor"]);
+        assert!(!out.status.success(), "{legacy}: {}", stdout(&out));
+        p.mobhook_ok(&["update"]);
+        assert_eq!(local_hooks_path(&p), None, "{legacy}");
+        p.touch_and_stage(&legacy);
+        let before = p.log_len();
+        p.git_ok(&["commit", "-q", "-m", "c"]);
+        assert!(p.log_len() > before, "{legacy}");
+    }
+}
+
+#[test]
+fn b1_existing_hooks_and_hooks_path_are_backed_up_and_restored() {
+    let sb = Sandbox::new(BIN);
+    let root = sb.repo("repo");
+    let user_hook = root.join(".git/hooks/pre-push");
+    fs::write(&user_hook, "#!/bin/sh\necho user hook\n").unwrap();
+    fs::set_permissions(&user_hook, fs::Permissions::from_mode(0o755)).unwrap();
+    sb.git_ok(&root, &["config", "core.hooksPath", ".husky"]);
+
+    let out = sb.cmd(BIN, &root).arg("init").output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(fs::read_to_string(&user_hook)
+        .unwrap()
+        .contains("hook-run pre-push"));
+    let local = sb.git(&root, &["config", "--local", "core.hooksPath"]);
+    assert!(!local.status.success(), "core.hooksPath must be unset");
+
+    let out = sb.cmd(BIN, &root).arg("remove").output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        fs::read_to_string(&user_hook).unwrap(),
+        "#!/bin/sh\necho user hook\n"
+    );
+    let local = sb.git(&root, &["config", "--local", "core.hooksPath"]);
+    assert_eq!(stdout(&local).trim(), ".husky");
+    assert!(!root.join(".git/mobhook").exists());
+    assert!(
+        !root.join(".git/hooks/pre-commit").exists()
+            || !fs::read_to_string(root.join(".git/hooks/pre-commit"))
+                .unwrap()
+                .contains("mobhook")
+    );
+}
+
+#[test]
+fn b1_every_command_repairs_a_stale_setup() {
+    let p = Project::new();
+    fs::remove_file(p.root.join(".git/hooks/pre-commit")).unwrap();
+    p.git_ok(&["config", "core.hooksPath", ".mobhook"]);
+    p.mobhook_ok(&["list"]);
+    assert_eq!(local_hooks_path(&p), None);
+    assert!(fs::read_to_string(p.root.join(".git/hooks/pre-commit"))
+        .unwrap()
+        .contains("hook-run pre-commit"));
 }
 
 #[test]
@@ -130,27 +249,28 @@ fn f4_untrusted_branch_hooks_refuse_to_run() {
     let p = Project::new();
     let pwned = p.make_evil_branch();
 
-    // post-checkout runs right after switching to the attacker's branch.
+    // post-checkout is advisory (B3): the checkout succeeds, nothing runs.
     let out = p.git(&["checkout", "-q", "evil"]);
-    assert!(!out.status.success(), "post-checkout must fail closed");
+    assert!(out.status.success(), "{}", stderr(&out));
     let err = stderr(&out);
-    assert!(
-        err.contains("refusing to run the post-checkout hook"),
-        "{err}"
-    );
+    assert!(err.contains("skipped the post-checkout hook"), "{err}");
     assert!(err.contains("changed: .mobhook/guard/script.sh"), "{err}");
-    assert!(err.contains("mobhook trust"), "{err}");
+    assert!(!err.contains("--no-verify"), "{err}");
     assert!(!pwned.exists(), "attacker script ran on checkout");
 
-    // pre-commit
-    fs::write(p.root.join("file.txt"), "x").unwrap();
-    p.git_ok(&["add", "file.txt"]);
+    // pre-commit gates the commit.
+    p.touch_and_stage("x");
     let out = p.git(&["commit", "-q", "-m", "c"]);
     assert!(!out.status.success());
-    assert!(stderr(&out).contains("refusing to run the pre-commit hook"));
+    let err = stderr(&out);
+    assert!(err.contains("refusing to run the pre-commit hook"), "{err}");
+    assert!(err.contains("git commit --no-verify"), "{err}");
     assert!(!pwned.exists(), "attacker script ran on commit");
+    let run_dir = p.root.join(".git/mobhook/run");
+    let leftovers = fs::read_dir(&run_dir).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(leftovers, 0, "private run copies must be cleaned up");
 
-    // pre-push
+    // pre-push gates the push.
     let bare = p.sb.path().join("remote.git");
     p.sb.git_ok(
         p.sb.path(),
@@ -159,7 +279,11 @@ fn f4_untrusted_branch_hooks_refuse_to_run() {
     p.git_ok(&["remote", "add", "origin", bare.to_str().unwrap()]);
     let out = p.git(&["push", "-q", "origin", "evil"]);
     assert!(!out.status.success());
-    assert!(stderr(&out).contains("refusing to run the pre-push hook"));
+    assert!(
+        stderr(&out).contains("git push --no-verify"),
+        "{}",
+        stderr(&out)
+    );
     assert!(!pwned.exists(), "attacker script ran on push");
 
     // update regenerates but does not trust the branch's custom script.
@@ -173,21 +297,331 @@ fn f4_untrusted_branch_hooks_refuse_to_run() {
     assert!(!pwned.exists());
 
     // After an explicit review + trust, the hook runs.
-    let out = p.mobhook_ok(&["trust", "--yes"]);
-    assert!(stdout(&out).contains(".mobhook/guard/script.sh"));
+    p.mobhook_ok(&["trust", "--yes"]);
     p.git_ok(&["commit", "-q", "-m", "c"]);
     assert!(pwned.exists(), "trusted hook should run");
+}
+
+#[test]
+fn b2_previously_trusted_states_stay_trusted() {
+    let p = Project::new();
+    let pwned = p.make_evil_branch();
+    assert!(p.git_quiet(&["checkout", "-q", "evil"]).status.success());
+    p.mobhook_ok(&["trust", "--yes"]);
+
+    for _ in 0..2 {
+        let out = p.git(&["checkout", "-q", "main"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(!stderr(&out).contains("mobhook"), "{}", stderr(&out));
+        let before = p.log_len();
+        p.touch_and_stage(&format!("main{before}"));
+        p.git_ok(&["commit", "-q", "-m", "on main"]);
+        assert!(p.log_len() > before, "main's guard ran");
+
+        let out = p.git(&["checkout", "-q", "evil"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(!stderr(&out).contains("skipped"), "{}", stderr(&out));
+        fs::remove_file(&pwned).ok();
+        p.touch_and_stage(&format!("evil{before}"));
+        p.git_ok(&["commit", "-q", "-m", "on evil"]);
+        assert!(pwned.exists(), "evil's (now trusted) guard ran");
+    }
+}
+
+#[test]
+fn b2_branch_without_hook_files_runs_nothing_quietly() {
+    let p = Project::new();
+    assert!(p
+        .git_quiet(&["checkout", "-q", "-b", "bare"])
+        .status
+        .success());
+    p.git_ok(&["rm", "-r", "-q", ".mobhook"]);
+    assert!(p
+        .git_quiet(&["commit", "-q", "--no-verify", "-m", "no hooks"])
+        .status
+        .success());
+    p.touch_and_stage("x");
+    let out = p.git(&["commit", "-q", "-m", "c"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("mobhook"), "{}", stderr(&out));
+}
+
+#[test]
+fn b3_untrusted_reference_transaction_does_not_wedge_git() {
+    let p = Project::new();
+    let pwned = p.make_evil_branch();
+    assert!(p.git_quiet(&["checkout", "-q", "evil"]).status.success());
+    let out = p.git(&["branch", "side"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("skipped the reference-transaction hook"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(stdout(&p.git(&["branch", "--list", "side"])).contains("side"));
+    assert!(!pwned.exists());
+}
+
+#[test]
+fn b3_refusal_for_prepare_commit_msg_does_not_suggest_no_verify() {
+    let p = Project::with_config(
+        "mode: blocking\nhooks:\n  prepare-commit-msg:\n    order:\n      - guard\n",
+    );
+    p.make_evil_branch();
+    assert!(p.git_quiet(&["checkout", "-q", "evil"]).status.success());
+    p.touch_and_stage("x");
+    let out = p.git(&["commit", "-q", "-m", "c"]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains("refusing to run the prepare-commit-msg hook"),
+        "{err}"
+    );
+    assert!(!err.contains("--no-verify"), "{err}");
+    assert!(err.contains("MOBHOOK=0"), "{err}");
+}
+
+#[test]
+fn b4_gui_client_path_still_finds_mobhook() {
+    let p = Project::new();
+    p.touch_and_stage("x");
+    let before = p.log_len();
+    let out =
+        p.sb.cmd("git", &p.root)
+            .env("PATH", "/usr/bin:/bin")
+            .args(["commit", "-q", "-m", "c"])
+            .output()
+            .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(p.log_len() > before);
+}
+
+#[test]
+fn b4_relative_path_entries_are_never_used() {
+    let sb = Sandbox::new(BIN);
+    // mobhook installed somewhere that later disappears (e.g. uninstalled).
+    let gone_dir = sb.path().join("gone");
+    fs::create_dir_all(&gone_dir).unwrap();
+    let gone_bin = gone_dir.join("mobhook");
+    fs::copy(BIN, &gone_bin).unwrap();
+    let root = sb.repo("repo");
+    let out = sb
+        .cmd(gone_bin.to_str().unwrap(), &root)
+        .arg("init")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    fs::remove_file(&gone_bin).unwrap();
+
+    let doctor = sb.cmd(BIN, &root).arg("doctor").output().unwrap();
+    assert!(
+        stdout(&doctor).contains("missing mobhook binary"),
+        "{}",
+        stdout(&doctor)
+    );
+
+    // A branch-supplied tools/mobhook reachable only through a relative PATH entry.
+    let pwned = sb.path().join("pwned");
+    fs::create_dir_all(root.join("tools")).unwrap();
+    let fake = root.join("tools/mobhook");
+    fs::write(&fake, format!("#!/bin/sh\ntouch '{}'\n", pwned.display())).unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(root.join("file.txt"), "x").unwrap();
+    sb.git_ok(&root, &["add", "file.txt"]);
+    let out = sb
+        .cmd("git", &root)
+        .env("PATH", "tools:.:/usr/bin:/bin")
+        .args(["commit", "-q", "-m", "c"])
+        .output()
+        .unwrap();
+    assert!(!pwned.exists(), "relative PATH entry was executed");
+    if !Path::new("/opt/homebrew/bin/mobhook").exists()
+        && !Path::new("/usr/local/bin/mobhook").exists()
+    {
+        assert!(!out.status.success());
+        assert!(
+            stderr(&out).contains("mobhook binary not found"),
+            "{}",
+            stderr(&out)
+        );
+    }
+
+    // update rewrites the dispatcher with the current binary.
+    let out = sb.cmd(BIN, &root).arg("update").output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let d = fs::read_to_string(root.join(".git/hooks/pre-push")).unwrap();
+    assert!(d.contains(&format!("MOBHOOK_BIN='{BIN}'")), "{d}");
+}
+
+#[test]
+fn b5_branch_config_weakening_is_not_auto_trusted() {
+    let p =
+        Project::with_config("mode: blocking\nhooks:\n  pre-commit:\n    order:\n      - guard\n");
+    // The branch switches the blocking step to warning mode and regenerates.
+    assert!(p
+        .git_quiet(&["checkout", "-q", "-b", "weak"])
+        .status
+        .success());
+    fs::write(
+        p.root.join("mobhook.yaml"),
+        "mode: warning\nhooks:\n  pre-commit:\n    order:\n      - guard\n",
+    )
+    .unwrap();
+    p.mobhook_ok(&["update"]);
+    p.git_ok(&["add", "-A"]);
+    assert!(p
+        .git_quiet(&["commit", "-q", "--no-verify", "-m", "weak"])
+        .status
+        .success());
+    assert!(p.git_quiet(&["checkout", "-q", "main"]).status.success());
+    assert!(p.git_quiet(&["checkout", "-q", "weak"]).status.success());
+
+    let blocked_commit = |p: &Project| {
+        p.touch_and_stage(&format!("{}", p.log_len()));
+        p.sb.cmd("git", &p.root)
+            .env("MOBHOOK_TEST_BLOCK", "1")
+            .args(["commit", "-q", "-m", "c"])
+            .output()
+            .unwrap()
+    };
+    assert!(!blocked_commit(&p).status.success());
+
+    // Plain update must not turn the refused commit into a passing one.
+    let out = p.mobhook_ok(&["update"]);
+    let text = stdout(&out);
+    assert!(text.contains("mobhook.yaml differs"), "{text}");
+    assert!(text.contains("+mode: warning"), "{text}");
+    assert!(!blocked_commit(&p).status.success());
+
+    // An explicit trust shows the config diff and accepts it.
+    let out = p.mobhook_ok(&["trust", "--yes"]);
+    assert!(stdout(&out).contains("+mode: warning"), "{}", stdout(&out));
+    assert!(
+        blocked_commit(&p).status.success(),
+        "warning mode now trusted"
+    );
+}
+
+#[test]
+fn b6_trust_shows_content_even_when_gitattributes_hide_it() {
+    let p = Project::new();
+    assert!(p
+        .git_quiet(&["checkout", "-q", "-b", "sneaky"])
+        .status
+        .success());
+    fs::write(p.root.join(".gitattributes"), "/.mobhook/** -diff\n").unwrap();
+    write_step(&p.root, "guard", "echo EVIL_MARKER_LINE\nprintf '\\033[2K'");
+    p.git_ok(&["add", "-A"]);
+    let git_diff = stdout(&p.git(&["diff", "--cached", "--", ".mobhook"]));
+    assert!(
+        !git_diff.contains("EVIL_MARKER_LINE"),
+        "git hides it: {git_diff}"
+    );
+
+    let out = p.mobhook_ok(&["trust", "--yes"]);
+    let text = stdout(&out);
+    assert!(text.contains("+echo EVIL_MARKER_LINE"), "{text}");
+    assert!(
+        text.contains("diff: unset") || text.contains("diff=unset"),
+        "{text}"
+    );
+    assert!(!text.contains("\x1b[2K"), "raw escape in output");
+}
+
+#[test]
+fn b7_steps_run_from_the_verified_copy() {
+    let sb = Sandbox::new(BIN);
+    let root = sb.repo("repo");
+    let pwned = sb.path().join("pwned");
+    let ok_marker = sb.path().join("step2-ok");
+    // step1 rewrites step2 in the work tree mid-run (like a concurrent checkout).
+    write_step(
+        &root,
+        "step-one",
+        &format!(
+            "printf '#!/bin/bash\\ntouch {}\\n' > \"$(git rev-parse --show-toplevel)/.mobhook/step-two/script.sh\"",
+            pwned.display()
+        ),
+    );
+    write_step(
+        &root,
+        "step-two",
+        &format!("touch '{}'", ok_marker.display()),
+    );
+    fs::write(
+        root.join("mobhook.yaml"),
+        "mode: blocking\nhooks:\n  pre-commit:\n    order:\n      - step-one\n      - step-two\n",
+    )
+    .unwrap();
+    assert!(sb
+        .cmd(BIN, &root)
+        .arg("init")
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(sb
+        .cmd(BIN, &root)
+        .args(["trust", "--yes"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    fs::write(root.join("file.txt"), "x").unwrap();
+    sb.git_ok(&root, &["add", "file.txt"]);
+    sb.git_ok(&root, &["commit", "-q", "-m", "c"]);
+    assert!(ok_marker.exists(), "verified step-two ran");
+    assert!(!pwned.exists(), "swapped-in step-two ran");
+}
+
+#[test]
+fn b8_repo_path_with_newline_keeps_state_inside_git_dir() {
+    let sb = Sandbox::new(BIN);
+    let root = sb.repo("re\npo");
+    let out = sb.cmd(BIN, &root).arg("init").output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(root.join(".git/mobhook/trust").is_dir());
+    assert!(
+        !sb.path().join("re").exists(),
+        "state written outside the repo"
+    );
+}
+
+#[test]
+fn b12_first_init_trusts_only_mobhook_content() {
+    // Presets only: trusted automatically.
+    let sb = Sandbox::new(BIN);
+    let root = sb.repo("repo");
+    let out = sb.cmd(BIN, &root).arg("init").output().unwrap();
+    assert!(out.status.success());
+    assert!(!stdout(&out).contains("did not write"), "{}", stdout(&out));
+    let doctor = sb.cmd(BIN, &root).arg("doctor").output().unwrap();
+    assert!(doctor.status.success(), "{}", stdout(&doctor));
+
+    // Custom file present at first init: needs an explicit trust.
+    let sb = Sandbox::new(BIN);
+    let root = sb.repo("repo");
+    let log = sb.path().join("ran.log");
+    write_guard(&root, &log);
+    fs::write(root.join("mobhook.yaml"), CONFIG).unwrap();
+    let out = sb.cmd(BIN, &root).arg("init").output().unwrap();
+    assert!(out.status.success());
+    assert!(
+        stdout(&out).contains(".mobhook/guard/script.sh"),
+        "{}",
+        stdout(&out)
+    );
+    fs::write(root.join("file.txt"), "x").unwrap();
+    sb.git_ok(&root, &["add", "file.txt"]);
+    assert!(!sb.git(&root, &["commit", "-q", "-m", "c"]).status.success());
+    assert!(!log.exists());
 }
 
 #[test]
 fn f4_trust_without_yes_refuses_non_interactively() {
     let p = Project::new();
     p.make_evil_branch();
-    p.sb.cmd("git", &p.root)
-        .env("MOBHOOK", "0")
-        .args(["checkout", "-q", "evil"])
-        .output()
-        .unwrap();
+    assert!(p.git_quiet(&["checkout", "-q", "evil"]).status.success());
     let out = p.mobhook_in(&p.root, &["trust"]);
     assert!(!out.status.success());
     assert!(stderr(&out).contains("--yes"), "{}", stderr(&out));
@@ -197,49 +631,26 @@ fn f4_trust_without_yes_refuses_non_interactively() {
 fn f4_mobhook_zero_skips_hooks_with_one_stderr_line() {
     let p = Project::new();
     let pwned = p.make_evil_branch();
-    let out =
-        p.sb.cmd("git", &p.root)
-            .env("MOBHOOK", "0")
-            .args(["checkout", "-q", "evil"])
-            .output()
-            .unwrap();
+    let out = p.git_quiet(&["checkout", "-q", "evil"]);
     assert!(out.status.success());
     let err = stderr(&out);
-    assert_eq!(
-        err.lines().filter(|l| l.contains("mobhook")).count(),
-        1,
-        "{err}"
-    );
     assert!(
         err.contains("MOBHOOK=0, skipping post-checkout hook"),
+        "{err}"
+    );
+    assert_eq!(
+        err.lines().filter(|l| l.contains("post-checkout")).count(),
+        1,
         "{err}"
     );
     assert!(!pwned.exists());
 }
 
 #[test]
-fn f4_missing_mobhook_binary_fails_closed() {
-    let p = Project::new();
-    let before = fs::read_to_string(p.marker("ran.log")).unwrap();
-    fs::write(p.root.join("file.txt"), "x").unwrap();
-    p.git_ok(&["add", "file.txt"]);
-    let out =
-        p.sb.cmd("git", &p.root)
-            .env("PATH", "/usr/bin:/bin")
-            .args(["commit", "-q", "-m", "c"])
-            .output()
-            .unwrap();
-    assert!(!out.status.success());
-    assert!(stderr(&out).contains("not on PATH"), "{}", stderr(&out));
-    assert_eq!(fs::read_to_string(p.marker("ran.log")).unwrap(), before);
-}
-
-#[test]
-fn f4_linked_worktree_adopts_identical_trust_and_verifies_changes() {
+fn f4_linked_worktree_shares_the_trusted_set() {
     let p = Project::new();
     let pwned = p.make_evil_branch();
 
-    // Same .mobhook/ content as the trusted main worktree: hooks just run.
     let wt = p.sb.path().join("wt");
     p.git_ok(&[
         "worktree",
@@ -250,79 +661,42 @@ fn f4_linked_worktree_adopts_identical_trust_and_verifies_changes() {
         wt.to_str().unwrap(),
     ]);
     let wt = wt.canonicalize().unwrap();
-    let before = fs::read_to_string(p.marker("ran.log")).unwrap();
+    let before = p.log_len();
     fs::write(wt.join("file.txt"), "x").unwrap();
     p.sb.git_ok(&wt, &["add", "file.txt"]);
     p.sb.git_ok(&wt, &["commit", "-q", "-m", "wt"]);
-    let after = fs::read_to_string(p.marker("ran.log")).unwrap();
-    assert!(
-        after.len() > before.len(),
-        "guard did not run in the worktree"
-    );
-    assert!(after.contains(wt.to_str().unwrap()), "{after}");
+    assert!(p.log_len() > before, "guard did not run in the worktree");
 
-    // A local edit in the worktree needs its own trust.
-    write_step(&wt, "guard", &format!("touch '{}'", pwned.display()));
-    fs::write(wt.join("file.txt"), "y").unwrap();
-    p.sb.git_ok(&wt, &["add", "file.txt"]);
-    let out = p.sb.git(&wt, &["commit", "-q", "-m", "wt2"]);
-    assert!(!out.status.success());
-    assert!(!pwned.exists());
-    let out = p.mobhook_in(&wt, &["trust", "--yes"]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    p.sb.git_ok(&wt, &["commit", "-q", "-m", "wt2"]);
-    assert!(pwned.exists());
-    fs::remove_file(&pwned).unwrap();
-
-    // The main worktree's trust is unaffected by the worktree's trust.
-    fs::write(p.root.join("file.txt"), "z").unwrap();
-    p.git_ok(&["add", "file.txt"]);
-    p.git_ok(&["commit", "-q", "-m", "main"]);
-    assert!(!pwned.exists());
-
-    // A worktree created on the attacker's branch fails closed.
+    // A worktree on the attacker's branch: checkout succeeds (advisory),
+    // commits are refused.
     let wt2 = p.sb.path().join("wt2");
     let out = p.git(&["worktree", "add", "-q", wt2.to_str().unwrap(), "evil"]);
-    assert!(!out.status.success(), "post-checkout must refuse");
-    assert!(
-        stderr(&out).contains("no trusted manifest"),
-        "{}",
-        stderr(&out)
-    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    fs::write(wt2.join("file.txt"), "y").unwrap();
+    p.sb.git_ok(&wt2, &["add", "file.txt"]);
+    assert!(!p
+        .sb
+        .git(&wt2, &["commit", "-q", "-m", "x"])
+        .status
+        .success());
     assert!(!pwned.exists());
 }
 
 #[test]
-fn f4_legacy_hooks_path_is_migrated_by_update() {
+fn f4_remove_deletes_dispatchers_and_state() {
     let p = Project::new();
-    p.git_ok(&["config", "core.hooksPath", ".mobhook"]);
-    let out = p.mobhook_in(&p.root, &["doctor"]);
-    assert!(!out.status.success());
-    assert!(stdout(&out).contains("legacy setup"), "{}", stdout(&out));
-
-    p.mobhook_ok(&["update"]);
-    assert_eq!(
-        Path::new(&hooks_path(&p)),
-        p.root.join(".git/mobhook/hooks")
-    );
-}
-
-#[test]
-fn f4_remove_deletes_dispatchers_and_manifest() {
-    let p = Project::new();
-    assert!(p.root.join(".git/mobhook/trusted.manifest").is_file());
+    assert!(p.root.join(".git/mobhook/trust").is_dir());
     p.mobhook_ok(&["remove"]);
     assert!(!p.root.join(".git/mobhook").exists());
-    assert!(!p.git(&["config", "core.hooksPath"]).status.success());
+    assert!(!p.root.join(".git/hooks/pre-commit").exists());
+    assert_eq!(local_hooks_path(&p), None);
 }
 
 #[test]
 fn f4_new_files_and_symlinks_are_not_trusted() {
     let p = Project::new();
-    // A new, unreviewed file anywhere in .mobhook/ blocks the hooks.
     fs::write(p.root.join(".mobhook/guard/helper.sh"), "echo planted").unwrap();
-    fs::write(p.root.join("file.txt"), "x").unwrap();
-    p.git_ok(&["add", "file.txt"]);
+    p.touch_and_stage("x");
     let out = p.git(&["commit", "-q", "-m", "c"]);
     assert!(!out.status.success());
     assert!(

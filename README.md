@@ -49,20 +49,23 @@ mobhook update
 # 4. Commit mobhook.yaml and .mobhook/ to share them with your team
 ```
 
-A teammate who clones the repo runs `mobhook init` once. After that, whenever `.mobhook/` changes (a pull, a branch checkout, your own edit), run `mobhook trust` to review and approve it — see [Trust model](#trust-model).
+A teammate who clones the repo runs `mobhook init` once (and `mobhook trust` if the repo has custom hooks). After that, whenever `.mobhook/` or `mobhook.yaml` changes to content you have not trusted before (a pull, a new branch, your own edit), hooks refuse until you run `mobhook trust` — see [Trust model](#trust-model).
 
 ## Commands
 
 | Command | Description |
 |---------|-------------|
-| `mobhook init [--force] [path]` | Create `mobhook.yaml`, set up `.mobhook/`, install the hook dispatchers and set `core.hooksPath` (no network) |
-| `mobhook update` | Regenerate `.mobhook/` from `mobhook.yaml`; restores built-in preset scripts (no network) |
+| `mobhook init [--force] [path]` | Create `mobhook.yaml`, set up `.mobhook/` and install the hook dispatchers in `.git/hooks` (no network) |
+| `mobhook update` | Regenerate `.mobhook/` from `mobhook.yaml`; restores built-in preset scripts and replaces never-customised older preset configs (no network) |
 | `mobhook create <name>` | Scaffold a custom hook |
 | `mobhook fetch <preset> [--allow-bundled-fallback]` | Install or refresh a preset; the only command that syncs `remote` rules. With `remote` set, a sync failure is an error unless `--allow-bundled-fallback` is given |
 | `mobhook list` | Show available/installed presets and custom hooks (local only) |
-| `mobhook trust [--yes]` | Show what changed in `.mobhook/` since you last trusted it, then trust the current content |
-| `mobhook remove` | Remove mobhook from the project and restore any previous `core.hooksPath` |
-| `mobhook doctor` | Check tools, configuration, dispatchers and trust; exits 1 when it finds an issue |
+| `mobhook trust [--yes]` | Show the full content diff of `.mobhook/` and `mobhook.yaml` since you last trusted them, then trust the current content |
+| `mobhook diff-preset <preset>` | Show how your preset config files (`gitleaks.toml`, `.mobsf`) differ from the current bundled defaults |
+| `mobhook remove` | Remove mobhook from the project; restores any `.git/hooks` files and `core.hooksPath` it replaced |
+| `mobhook doctor` | Check configuration, dispatchers, trust, preset configs and required tools; exits 1 when it finds an issue |
+
+Every command except `doctor` (read-only) also repairs a stale hook setup, e.g. a missing dispatcher or a legacy `core.hooksPath`.
 
 ## Configuration
 
@@ -95,13 +98,16 @@ hooks:
 
 `.mobhook/` is committed, so its content comes from whoever wrote the branch you have checked out. To keep `git checkout <someone's branch>` from running their code on your machine:
 
-- `core.hooksPath` points to small dispatchers in your git directory (`<git-common-dir>/mobhook/hooks`), outside the tracked tree. mobhook writes them; a branch cannot change them.
-- Before running a hook, the dispatcher checks `.mobhook/` (every file's path, exec bit and SHA-256) against the manifest you trusted, stored per worktree in your git directory. Any difference — a changed, added or removed file, or a symlink — and the hook refuses to run, lists the paths, and exits 1.
-- Review the listed paths (`git diff`, `git log -p -- .mobhook/`), then run `mobhook trust`.
-- `init`, `update` and `fetch` trust only content mobhook wrote itself (generated hooks, bundled preset files). Custom hook scripts and remote-synced files always need `mobhook trust`.
-- Existing projects that used `core.hooksPath=.mobhook` are migrated by `mobhook init` or `mobhook update`; the content already in place becomes the trusted baseline.
+- mobhook installs small dispatchers into git's own hooks directory (`<git-common-dir>/hooks`, i.e. `.git/hooks`) and leaves `core.hooksPath` unset. They are outside the tracked tree, shared by linked worktrees, and keep working if you move the checkout. Existing files there (and an existing `core.hooksPath`) are backed up and restored by `mobhook remove`.
+- Each dispatcher calls mobhook by an absolute path recorded at install time (the stable Homebrew/`cargo install` path, not a versioned one), then `/opt/homebrew/bin`, `/usr/local/bin`, `~/.cargo/bin` and absolute `PATH` entries. Relative `PATH` entries are never used. GUI git clients therefore work without `mobhook` on their `PATH`.
+- Before a hook runs, mobhook copies `.mobhook/` to a private directory while hashing every file (path, exec bit, SHA-256), and runs the copy only if that exact state is one you trusted. Every state you trusted stays trusted, so switching between reviewed branches needs no new trust. A branch without `.mobhook/<hook>` runs nothing.
+- If the state is not trusted, hooks that gate an action (`pre-commit`, `commit-msg`, `pre-push`, `pre-merge-commit`, `prepare-commit-msg`, `pre-rebase`, `applypatch-msg`, `pre-applypatch`, `sendemail-validate`) refuse and exit 1. The other hooks (`post-*`, `reference-transaction`, `pre-auto-gc`, `fsmonitor-watchman`) print a warning, run nothing, and never block git.
+- `mobhook trust` prints the content diff itself (ignoring `.gitattributes`, textconv and external diff drivers, and warning about any attributes on these paths), then asks for confirmation (`--yes` when non-interactive).
+- `mobhook.yaml` is trusted too. `init`, `update`, `fetch` and `create` trust their own output (generated hooks, bundled preset files) only when the `mobhook.yaml` they read is trusted and every other file matches what you trusted; otherwise they show what changed and ask you to run `mobhook trust`. Custom hook scripts and remote-synced files always need `mobhook trust`.
+- First setup: a fresh `mobhook init` trusts the generated content automatically. If the repo already contains custom or remote-synced hook files, `mobhook trust` is required.
+- Files larger than 8 MiB, symlinks and special files in `.mobhook/` are never trusted.
 
-Limits: trust covers files under `.mobhook/` only, not other repo files a step calls.
+Limits: trust covers `.mobhook/` and `mobhook.yaml` only, not other repo files a step calls. Steps run from the private copy, so a custom script must locate repo files with `git rev-parse --show-toplevel`, not relative to its own path.
 
 ## Security & validation rules
 
@@ -190,12 +196,12 @@ Every step receives git's hook arguments and the same full stdin (for `pre-push`
 
 ## How It Works
 
-1. `mobhook init` creates `.mobhook/`, installs dispatchers in your git directory and points `core.hooksPath` at them (a different existing `core.hooksPath` is saved and restored by `mobhook remove`)
+1. `mobhook init` creates `.mobhook/` and installs a dispatcher per configured hook type in `.git/hooks`
 2. Preset folders are installed into `.mobhook/`
 3. A combined bash script is generated per hook type in `.mobhook/`
-4. Commit `.mobhook/` to share it with your team; each developer's dispatcher runs it only after `mobhook trust`
+4. Commit `mobhook.yaml` and `.mobhook/` to share them; each developer's dispatcher runs them only after the content is trusted (`mobhook trust`)
 
-Upgrading from 0.4.x: run `mobhook update` once per clone to migrate to the dispatchers, then commit the regenerated `.mobhook/`. Regenerate any `.gitleaksignore` entries that contain absolute paths.
+Upgrading from 0.4.x: run `mobhook update` once per clone. It moves the hooks to `.git/hooks`, removes `core.hooksPath=.mobhook`, and replaces preset config files that are an unmodified older bundled version. If the repo has custom hooks, run `mobhook trust` after reviewing them. If you customised `gitleaks.toml` or `.mobsf`, `mobhook doctor` reports it: compare with `mobhook diff-preset security`, then mark the file as reviewed by making its first line `# mobhook: reviewed-against <mobhook version>`. Regenerate any `.gitleaksignore` entries that contain absolute paths.
 
 ## Skipping Hooks
 

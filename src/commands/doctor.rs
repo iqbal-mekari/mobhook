@@ -1,5 +1,5 @@
 use anyhow::Result;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -8,12 +8,13 @@ use std::process;
 use crate::core::config::MobhookConfig;
 use crate::core::hook_manager::{is_mobhook_hooks_path, HookManager};
 use crate::core::logger::Logger;
+use crate::core::preset::{config_state, reviewed_marker, ConfigState};
 use crate::core::remote_sync::RemoteSync;
-use crate::core::tools;
-use crate::core::trust::{self, dispatcher_script, GitDirs};
+use crate::core::tools::{self, ToolLocation};
+use crate::core::trust::{self, dispatcher_bin, dispatcher_script, is_dispatcher, GitDirs};
 use crate::presets;
 
-/// Report problems; exits 1 when any issue is found so CI and scripts can rely on it.
+/// Report problems (read-only); exits 1 when any issue is found.
 pub fn run() -> Result<()> {
     let logger = Logger::new(false);
     logger.header("mobhook doctor");
@@ -91,90 +92,108 @@ pub fn run() -> Result<()> {
     }
     logger.line();
 
-    // Git configuration, dispatchers and trust
-    logger.info("Git configuration and trust:");
+    // Git setup, dispatchers and trust
+    logger.info("Git hooks and trust:");
     let mgr = HookManager::new(&project_root);
     match GitDirs::locate(&project_root) {
         Err(e) => issue(&logger, &format!("{e:#}")),
         Ok(dirs) => {
-            let target = dirs.dispatcher_dir();
+            let hooks = dirs.hooks_dir();
+            let hooks_canon = hooks.canonicalize().unwrap_or(hooks.clone());
             match mgr.local_hooks_path() {
-                Ok(Some(v)) if Path::new(&v) == target => {
-                    logger.success("core.hooksPath points at mobhook's verified dispatchers")
-                }
                 Ok(Some(v)) if matches!(v.as_str(), ".mobhook" | "./.mobhook" | ".mobhook/") => issue(
                     &logger,
                     "core.hooksPath = .mobhook (legacy setup: hooks from any checked-out branch run unverified) -- run \"mobhook update\" to migrate",
                 ),
-                Ok(Some(v)) if is_mobhook_hooks_path(&v) => issue(
+                Ok(Some(v)) if is_mobhook_hooks_path(&v) && Path::new(&v) != hooks_canon => issue(
                     &logger,
-                    &format!("core.hooksPath = {v} is a stale mobhook path -- run \"mobhook update\""),
+                    &format!("core.hooksPath = {v} is an outdated or stale mobhook setting -- run \"mobhook update\""),
                 ),
-                Ok(Some(v)) => issue(
+                Ok(_) => {}
+                Err(e) => issue(&logger, &format!("{e:#}")),
+            }
+            match mgr.effective_hooks_dir() {
+                Ok(eff) if eff == hooks_canon => {
+                    logger.success(&format!("git runs hooks from {}", hooks.display()))
+                }
+                Ok(eff) => issue(
                     &logger,
-                    &format!("core.hooksPath = {v} (not managed by mobhook) -- run \"mobhook update\""),
+                    &format!(
+                        "git runs hooks from {} instead of {} (core.hooksPath) -- run \"mobhook update\"",
+                        eff.display(),
+                        hooks.display()
+                    ),
                 ),
-                Ok(None) => issue(&logger, "core.hooksPath not set -- run \"mobhook init\""),
                 Err(e) => issue(&logger, &format!("{e:#}")),
             }
 
             if let Some(config) = &config {
-                for (hook_type, hook) in &config.hooks {
-                    if hook.order.is_empty() {
-                        continue;
-                    }
-                    let path = target.join(hook_type);
-                    let ok = fs::read_to_string(&path)
-                        .map(|c| c == dispatcher_script(hook_type))
-                        .unwrap_or(false)
-                        && fs::metadata(&path)
-                            .map(|m| m.permissions().mode() & 0o100 != 0)
-                            .unwrap_or(false);
-                    if !ok {
-                        issue(
-                            &logger,
-                            &format!("Dispatcher for {hook_type} is missing or modified -- run \"mobhook update\""),
-                        );
-                    }
-                }
+                check_dispatchers(&logger, config, &hooks, &mut issue);
             }
 
-            match (trust::scan(&project_root), trust::load(&dirs.manifest_path())) {
-                (Ok(tree), _) if !tree.untrusted.is_empty() => {
+            let store = dirs.store();
+            match trust::scan(&project_root) {
+                Ok(tree) if !tree.untrusted.is_empty() => {
                     issue(&logger, &trust::untrusted_message(&tree.untrusted))
                 }
-                (Ok(_), Ok(None)) => issue(
-                    &logger,
-                    "No trust manifest for this worktree -- review .mobhook/ and run \"mobhook trust\"",
-                ),
-                (Ok(tree), Ok(Some(m))) => {
-                    let d = trust::diff(&m, &tree.entries);
-                    if d.is_empty() {
-                        logger.success(".mobhook/ matches the trusted manifest");
-                    } else {
-                        issue(
-                            &logger,
-                            ".mobhook/ differs from the trusted manifest (hooks will refuse to run):",
-                        );
-                        for line in d.lines() {
-                            logger.warn(&line);
-                        }
-                        logger.warn("Review the paths, then run \"mobhook trust\".");
+                Ok(tree) if store.has_tree(&tree.entries) => logger.success(".mobhook/ is trusted"),
+                Ok(tree) => {
+                    issue(
+                        &logger,
+                        ".mobhook/ does not match any trusted state (hooks will refuse to run):",
+                    );
+                    let base = store.last_tree().ok().flatten().unwrap_or_default();
+                    for line in trust::diff(&base, &tree.entries).lines() {
+                        logger.warn(&line);
                     }
+                    logger.warn("Review the changes, then run \"mobhook trust\".");
                 }
-                (Err(e), _) | (_, Err(e)) => issue(&logger, &format!("{e:#}")),
+                Err(e) => issue(&logger, &format!("{e:#}")),
+            }
+            match trust::read_config(&project_root) {
+                Ok(Some(c)) if !store.has_config(&c) => issue(
+                    &logger,
+                    "mobhook.yaml is not trusted: \"mobhook update\" will not trust what it generates -- run \"mobhook trust\"",
+                ),
+                Ok(_) => {}
+                Err(e) => issue(&logger, &format!("{e:#}")),
             }
         }
     }
     logger.line();
 
-    // Tools (informational: a missing scanner is reported by the preset itself)
-    logger.info("Tools used by the bundled presets:");
-    for (name, hint) in tools::TOOL_HINTS {
-        if tools::find_tool(name).is_some() {
-            logger.success(&format!("{name}: available"));
-        } else {
-            logger.warn(&format!("{name}: not found -- {hint}"));
+    // Tools the configured presets need on PATH
+    logger.info("Tools required by the configured presets:");
+    let used: BTreeSet<String> = config
+        .as_ref()
+        .map(|c| c.installed_presets().into_iter().collect())
+        .unwrap_or_default();
+    for (name, preset, hint) in tools::PRESET_TOOLS {
+        let needed = used.contains(*preset);
+        let report = |logger: &Logger, msg: String, issue: &mut dyn FnMut(&Logger, &str)| {
+            if needed {
+                issue(logger, &msg);
+            } else {
+                logger.info(&format!(
+                    "{msg} (not needed: {preset} preset not configured)"
+                ));
+            }
+        };
+        match tools::locate_tool(name) {
+            ToolLocation::OnPath(p) => logger.success(&format!("{name}: {}", p.display())),
+            ToolLocation::LegacyBinOnly(p) => report(
+                &logger,
+                format!(
+                    "{name}: only at {} (not on PATH, so the hook cannot use it) -- install: {hint}",
+                    p.display()
+                ),
+                &mut issue,
+            ),
+            ToolLocation::Missing => report(
+                &logger,
+                format!("{name}: not found on PATH -- install: {hint}"),
+                &mut issue,
+            ),
         }
     }
     logger.line();
@@ -188,9 +207,57 @@ pub fn run() -> Result<()> {
     }
 }
 
+fn check_dispatchers(
+    logger: &Logger,
+    config: &MobhookConfig,
+    hooks: &Path,
+    issue: &mut impl FnMut(&Logger, &str),
+) {
+    for (hook_type, hook) in &config.hooks {
+        if hook.order.is_empty() {
+            continue;
+        }
+        let path = hooks.join(hook_type);
+        let content = fs::read(&path).unwrap_or_default();
+        if !is_dispatcher(&content) {
+            issue(
+                logger,
+                &format!(
+                    ".git/hooks/{hook_type}: mobhook dispatcher missing -- run \"mobhook update\""
+                ),
+            );
+            continue;
+        }
+        let text = String::from_utf8_lossy(&content);
+        let bin = dispatcher_bin(&text).unwrap_or_default();
+        let bin_path = (!bin.is_empty()).then(|| PathBuf::from(&bin));
+        let intact = text == dispatcher_script(hook_type, bin_path.as_deref())
+            && fs::metadata(&path)
+                .map(|m| m.permissions().mode() & 0o100 != 0)
+                .unwrap_or(false);
+        if !intact {
+            issue(
+                logger,
+                &format!(
+                    ".git/hooks/{hook_type}: dispatcher was modified -- run \"mobhook update\""
+                ),
+            );
+        } else if !bin_path.as_deref().is_some_and(|p| {
+            fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        }) {
+            issue(
+                logger,
+                &format!(
+                    ".git/hooks/{hook_type}: points at a missing mobhook binary ({bin}) -- run \"mobhook update\""
+                ),
+            );
+        }
+    }
+}
+
 /// Built-in preset scripts must match their source (bundle, or the verified
-/// remote cache); a script that cannot be restored is an issue. Preset config
-/// files are project-owned: a difference from the bundled default is a note.
+/// remote cache). Preset config files: an older bundled default is replaced
+/// by update; a customised file must be reviewed against the current default.
 fn check_presets(
     logger: &Logger,
     config: &MobhookConfig,
@@ -205,13 +272,10 @@ fn check_presets(
     for preset in presets::builtin_presets() {
         let name = preset.name();
         let dir = hooks_dir.join(name);
-        if fs::symlink_metadata(&dir).is_err() {
+        let Ok(dir_meta) = fs::symlink_metadata(&dir) else {
             continue;
-        }
-        if !fs::symlink_metadata(&dir)
-            .map(|m| m.is_dir())
-            .unwrap_or(false)
-        {
+        };
+        if !dir_meta.is_dir() {
             issue(
                 logger,
                 &format!(".mobhook/{name} is not a directory: preset scripts cannot be restored"),
@@ -222,8 +286,7 @@ fn check_presets(
             let rel = &file.relative_path;
             let path = dir.join(rel);
             let shown = format!(".mobhook/{name}/{rel}");
-            let meta = fs::symlink_metadata(&path);
-            if let Ok(m) = &meta {
+            if let Ok(m) = fs::symlink_metadata(&path) {
                 if !m.file_type().is_file() {
                     issue(
                         logger,
@@ -256,10 +319,24 @@ fn check_presets(
                     ),
                     _ => {}
                 }
-            } else if current.as_deref().is_some_and(|c| c != file.content) {
-                logger.info(&format!(
-                    "Note: {shown} differs from the bundled default (project-owned config, kept by update)"
-                ));
+            } else if let Some(c) = current {
+                match config_state(name, rel, file.content, &c) {
+                    ConfigState::Current => {}
+                    ConfigState::OldBundled => issue(
+                        logger,
+                        &format!("{shown} is an outdated bundled default -- run \"mobhook update\" to replace it"),
+                    ),
+                    ConfigState::Reviewed => logger.info(&format!(
+                        "Note: {shown} is customised and marked as reviewed against this version's default"
+                    )),
+                    ConfigState::Customised => issue(
+                        logger,
+                        &format!(
+                            "{shown} is customised and has not been reviewed against the current default. See the differences with \"mobhook diff-preset {name}\"; once reviewed, make its first line: {}",
+                            reviewed_marker()
+                        ),
+                    ),
+                }
             }
         }
     }

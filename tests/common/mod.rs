@@ -40,9 +40,19 @@ impl Sandbox {
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
         let bin_dir = std::path::Path::new(mobhook_bin).parent().unwrap();
+        // Stand-ins for the scanners the presets need, so `doctor` can pass.
+        let stubs = dir.path().join("stubs");
+        std::fs::create_dir_all(&stubs).unwrap();
+        for tool in ["gitleaks", "mobsfscan", "semgrep", "jq", "flutter"] {
+            let p = stubs.join(tool);
+            std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let path_env = format!(
-            "{}:{}",
+            "{}:{}:{}",
             bin_dir.display(),
+            stubs.display(),
             std::env::var("PATH").unwrap_or_default()
         );
         Sandbox {

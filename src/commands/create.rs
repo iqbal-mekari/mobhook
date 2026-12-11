@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::process;
 
 use crate::core::logger::Logger;
-use crate::core::trust::{self, RecordMode};
+use crate::core::trust::{self, GitDirs, RecordInputs};
 use crate::core::validate::{is_supported_hook_type, is_valid_hook_name};
 
 pub fn run(name: &str) -> Result<()> {
@@ -43,6 +43,12 @@ pub fn run(name: &str) -> Result<()> {
     }
 
     logger.header("mobhook create");
+    super::repair_quietly(&project_root, &logger);
+    // Trusted state before the change: the template is mobhook's own content.
+    let base = GitDirs::locate(&project_root).ok().and_then(|dirs| {
+        let tree = trust::scan(&project_root).ok()?;
+        (tree.untrusted.is_empty() && dirs.store().has_tree(&tree.entries)).then_some(tree.entries)
+    });
 
     fs::create_dir_all(&hook_dir)?;
     let script_path = hook_dir.join("script.sh");
@@ -55,13 +61,19 @@ pub fn run(name: &str) -> Result<()> {
     logger.success(&format!("Created .mobhook/{name}/script.sh"));
     // The template is mobhook's own content: trust it if trust is set up.
     // Your later edits need "mobhook trust" before the hook will run them.
-    if let Err(e) = trust::record(
-        &project_root,
-        &[format!(".mobhook/{name}/script.sh")],
-        &[],
-        RecordMode::MergeIfExists,
-    ) {
-        logger.warn(&format!("Could not record the new hook as trusted: {e:#}"));
+    if base.is_some() {
+        match trust::record(
+            &project_root,
+            RecordInputs {
+                written: &[format!(".mobhook/{name}/script.sh")],
+                reads_config: false,
+                config_authored: false,
+                base,
+            },
+        ) {
+            Ok(r) => super::report_recorded(&logger, &project_root, &r),
+            Err(e) => logger.warn(&format!("Could not record the new hook as trusted: {e:#}")),
+        }
     }
     logger.line();
     logger.info("Next steps:");

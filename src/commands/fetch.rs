@@ -8,7 +8,7 @@ use crate::core::config::MobhookConfig;
 use crate::core::logger::Logger;
 use crate::core::preset::install_preset_files;
 use crate::core::remote_sync::RemoteSync;
-use crate::core::trust::{self, RecordMode};
+use crate::core::trust::{self, GitDirs, RecordInputs};
 use crate::presets;
 
 pub fn run(preset_name: Option<String>, allow_bundled_fallback: bool) -> Result<()> {
@@ -75,6 +75,12 @@ pub fn run(preset_name: Option<String>, allow_bundled_fallback: bool) -> Result<
             },
         };
 
+    super::repair_quietly(&project_root, &logger);
+    let base = GitDirs::locate(&project_root).ok().and_then(|dirs| {
+        let tree = trust::scan(&project_root).ok()?;
+        (tree.untrusted.is_empty() && dirs.store().has_tree(&tree.entries)).then_some(tree.entries)
+    });
+
     let dest_dir = hooks_dir.join(&name);
     let existed = dest_dir.exists();
     let report = install_preset_files(preset.as_ref(), &dest_dir, remote_files.as_ref(), false)?;
@@ -89,6 +95,11 @@ pub fn run(preset_name: Option<String>, allow_bundled_fallback: bool) -> Result<
     for f in &report.remote {
         logger.info(&format!("  from remote rules: .mobhook/{name}/{f}"));
     }
+    for f in &report.upgraded {
+        logger.success(&format!(
+            "Replaced outdated bundled .mobhook/{name}/{f} with the current default (it was never customised)"
+        ));
+    }
 
     // Bundled content is mobhook's own; remote-sourced files need review.
     let written: Vec<String> = report
@@ -96,8 +107,16 @@ pub fn run(preset_name: Option<String>, allow_bundled_fallback: bool) -> Result<
         .iter()
         .map(|f| format!(".mobhook/{name}/{f}"))
         .collect();
-    let pending = trust::record(&project_root, &written, &[], RecordMode::MergeIfExists)?;
-    super::report_pending(&logger, &pending);
+    let recorded = trust::record(
+        &project_root,
+        RecordInputs {
+            written: &written,
+            reads_config: config.is_some(),
+            config_authored: false,
+            base,
+        },
+    )?;
+    super::report_recorded(&logger, &project_root, &recorded);
 
     let already_in_config = config
         .as_ref()
