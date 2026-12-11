@@ -57,6 +57,105 @@ pub struct InstallReport {
     pub remote: Vec<String>,
     /// Existing scripts left untouched (remote rules not available offline).
     pub kept: Vec<String>,
+    /// Config files that were an unmodified older bundled version and were
+    /// replaced with the current one.
+    pub upgraded: Vec<String>,
+}
+
+/// SHA-256 of every preset config file mobhook has ever bundled, so a config
+/// that was never customised can be upgraded safely. The CURRENT bundled
+/// version is hashed at runtime from the embedded bytes and need not be here.
+///
+/// Produced with:
+///   for r in $(git log --format=%H -- <path>) $(git tag); do
+///     git show "$r:<path>" | shasum -a 256; done | sort -u
+/// for presets/security/gitleaks.toml and presets/security/.mobsf
+/// (v0.1.0 .. v0.4.2 and 0.5.0-rc.1). Append the outgoing hash whenever a
+/// bundled config file changes; tests/preset_test.rs re-checks released tags.
+pub const KNOWN_BUNDLED_CONFIG_SHA256: &[(&str, &str)] = &[
+    // v0.1.0 .. v0.4.2
+    (
+        "security/gitleaks.toml",
+        "01212951260ad8140d847a25d68789ae61e6e60c821a54710c5e611db55cc2cb",
+    ),
+    (
+        "security/gitleaks.toml",
+        "414f4e8ec5753c23e024b98b19dd05269054c874bc1cd443a0734b3a06694b75",
+    ),
+    // 0.5.0-rc.1
+    (
+        "security/gitleaks.toml",
+        "c9a80b281179d9af778c7fb135ee48cd30ec5d3b2a12dfa96ead95c8e79fdd4e",
+    ),
+    (
+        "security/.mobsf",
+        "20362869b53ee2f05882bec39c298f77888b0b19989a8c8060c3f786a40855fa",
+    ),
+    (
+        "security/.mobsf",
+        "2cc8b276bfd2b942c79f5e646a06c22f2bd79ff34e7dbbb4fa9914c214104fbb",
+    ),
+    // 0.5.0-rc.1
+    (
+        "security/.mobsf",
+        "b4be6d5cec97e9e0de0aff5fa23e305c032adc018a2f08586219d2d5c416c67e",
+    ),
+];
+
+/// How a project's copy of a preset config file relates to the bundle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigState {
+    /// Identical to the current bundled file.
+    Current,
+    /// An unmodified older bundled version: safe to replace.
+    OldBundled,
+    /// Customised, with a `# mobhook: reviewed-against <this version>` first line.
+    Reviewed,
+    /// Customised and not marked as reviewed against this version.
+    Customised,
+}
+
+/// First line that acknowledges a customised config was reviewed against the
+/// current default of this mobhook version.
+pub fn reviewed_marker() -> String {
+    format!("# mobhook: reviewed-against {}", env!("CARGO_PKG_VERSION"))
+}
+
+pub fn config_state(preset: &str, rel: &str, bundled: &[u8], current: &[u8]) -> ConfigState {
+    let normalise = |d: &[u8]| -> Vec<u8> {
+        let s = String::from_utf8_lossy(d).replace("\r\n", "\n");
+        s.into_bytes()
+    };
+    if current == bundled || normalise(current) == normalise(bundled) {
+        return ConfigState::Current;
+    }
+    let key = format!("{preset}/{rel}");
+    let hashes = [hex(current), hex(&normalise(current))];
+    if KNOWN_BUNDLED_CONFIG_SHA256
+        .iter()
+        .any(|(k, h)| *k == key && hashes.iter().any(|c| c == h))
+    {
+        return ConfigState::OldBundled;
+    }
+    let first = String::from_utf8_lossy(current)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_string();
+    if first == reviewed_marker() {
+        ConfigState::Reviewed
+    } else {
+        ConfigState::Customised
+    }
+}
+
+fn hex(d: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(d)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Preset file contract:
@@ -65,7 +164,8 @@ pub struct InstallReport {
 ///   `keep_existing_scripts` (remote configured but not available offline), an
 ///   existing script is left as-is instead of being replaced by the bundle.
 /// - every other file (gitleaks.toml, .mobsf, ...) is project-owned: written
-///   only when missing, never overwritten.
+///   when missing; replaced only when it is an unmodified older bundled
+///   version (see KNOWN_BUNDLED_CONFIG_SHA256); a customised file is kept.
 ///
 /// Files are written via a temp file + rename inside `preset_dir`, so a
 /// symlink planted at a file path is replaced, never written through, and a
@@ -115,13 +215,21 @@ fn install_files(
                 write_atomic(dest, rel, file.content, true)?;
                 report.bundled.push(rel.to_string());
             }
-        } else if !exists {
-            if let Some(src) = remote_src {
-                write_atomic(dest, rel, &read_remote_file(src)?, false)?;
-                report.remote.push(rel.to_string());
-            } else {
-                write_atomic(dest, rel, file.content, false)?;
-                report.bundled.push(rel.to_string());
+        } else {
+            let stale = exists
+                && config_state(name, rel, file.content, &fs::read(&target)?)
+                    == ConfigState::OldBundled;
+            if !exists || stale {
+                if let Some(src) = remote_src {
+                    write_atomic(dest, rel, &read_remote_file(src)?, false)?;
+                    report.remote.push(rel.to_string());
+                } else {
+                    write_atomic(dest, rel, file.content, false)?;
+                    report.bundled.push(rel.to_string());
+                }
+                if stale {
+                    report.upgraded.push(rel.to_string());
+                }
             }
         }
     }
