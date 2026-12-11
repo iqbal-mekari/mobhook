@@ -51,7 +51,7 @@ for s in validate-release-tag.sh render-formula.sh git-askpass.sh; do
 done
 
 echo "repo hygiene"
-for p in '.DS_Store' '.env*' '*.pem' '*.key' '*.p12' '*.jks' 'google-services.json' 'GoogleService-Info.plist' '.hook-reports/' '/target'; do
+for p in '.DS_Store' '.env*' '*.pem' '*.key' '*.p12' '*.pfx' '*.jks' '*.keystore' '*.p8' '*.mobileprovision' 'key.properties' 'keystore.properties' 'credentials.json' 'google-services.json' 'GoogleService-Info.plist' '.hook-reports/' '/target'; do
   if grep -qxF "$p" "$REPO_ROOT/.gitignore"; then pass ".gitignore has $p"; else fail ".gitignore missing $p"; fi
 done
 grep -q 'Private Vulnerability Reporting' "$REPO_ROOT/SECURITY.md" && pass "SECURITY.md mentions private reporting" || fail "SECURITY.md private reporting"
@@ -60,6 +60,14 @@ if grep -qiE 'TO BE FILLED IN|to be enabled|<SECURITY-CONTACT|[A-Za-z0-9._-]+@[A
   fail "SECURITY.md has no placeholder or email address"
 else
   pass "SECURITY.md has no placeholder or email address"
+fi
+grep -q 'gh attestation verify' "$REPO_ROOT/SECURITY.md" && pass "SECURITY.md documents attestation verification" || fail "SECURITY.md attestation verification"
+grep -qi 'Dependabot' "$REPO_ROOT/SECURITY.md" && pass "SECURITY.md notes Dependabot alerts/security updates" || fail "SECURITY.md Dependabot note"
+grep -qE 'GHSA|security advisor' "$REPO_ROOT/SECURITY.md" && pass "SECURITY.md commits to advisory publication" || fail "SECURITY.md advisory publication"
+if grep -qE 'v[0-9]+\.[0-9]+\.[0-9]+, v[0-9]+\.[0-9]+\.[0-9]+' "$REPO_ROOT/SECURITY.md"; then
+  fail "SECURITY.md does not hard-code a tag list"
+else
+  pass "SECURITY.md does not hard-code a tag list"
 fi
 grep -q '^## \[Unreleased\]' "$REPO_ROOT/CHANGELOG.md" && pass "CHANGELOG has Unreleased" || fail "CHANGELOG Unreleased"
 for v in 0.3.0 0.2.0 0.1.1 0.1.0; do

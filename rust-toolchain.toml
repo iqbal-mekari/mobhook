@@ -1,0 +1,7 @@
+# Exact Rust release used for CI and release builds (reproducibility).
+# Keep in sync with `toolchain:` in .github/workflows/*.yml; the release test
+# suite (tests/shell/release) fails if they drift. Bump deliberately.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
