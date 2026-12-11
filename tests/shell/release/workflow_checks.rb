@@ -1,6 +1,7 @@
 # Structural checks of the GitHub workflow files. Parsed with Ruby's YAML
 # (stdlib); no network access. Usage: ruby workflow_checks.rb REPO_ROOT
 require "yaml"
+require "fileutils"
 
 root = ARGV.fetch(0)
 $pass = 0
@@ -26,6 +27,17 @@ end
 def steps_of(wf)
   (wf["jobs"] || {}).flat_map { |jn, j| (j["steps"] || []).map { |s| [jn, s] } }
 end
+
+# The only jobs allowed any write scope, and exactly which permissions each gets.
+ALLOWED_WRITE = {
+  ["release.yml", "release"] => { "contents" => "write" },
+  ["release.yml", "attest"] => { "contents" => "read", "id-token" => "write", "attestations" => "write" },
+  ["ci.yml", "audit-alert"] => { "issues" => "write" },
+}.freeze
+
+toolchain_file = File.join(root, "rust-toolchain.toml")
+pinned_rust = File.exist?(toolchain_file) ? File.read(toolchain_file)[/^channel\s*=\s*"([^"]+)"/, 1] : nil
+check("rust-toolchain.toml pins an exact x.y.z channel", pinned_rust.to_s =~ /\A\d+\.\d+\.\d+\z/, pinned_rust.inspect)
 
 wf_dir = File.join(root, ".github", "workflows")
 files = Dir.glob(File.join(wf_dir, "*.{yml,yaml}")).sort
@@ -64,7 +76,26 @@ docs.each do |name, wf|
   (wf["jobs"] || {}).each do |jn, j|
     jp = j["permissions"]
     if jp.is_a?(Hash) && jp.values.include?("write")
-      check("#{name}/#{jn}: write permission only on release job", name == "release.yml" && jn == "release")
+      check("#{name}/#{jn}: write permission only on an allow-listed job with its exact scope",
+            ALLOWED_WRITE[[name, jn]] == jp, jp.inspect)
+    end
+  end
+end
+docs.each do |name, wf|
+  (wf["jobs"] || {}).each do |jn, j|
+    labels = [j["runs-on"]].flatten.map(&:to_s)
+    labels += Array(j.dig("strategy", "matrix", "include")).map { |m| m["os"].to_s }.reject(&:empty?)
+    check("#{name}/#{jn}: runner images pinned (no *-latest)", labels.none? { |l| l.include?("-latest") }, labels.inspect)
+  end
+  tc = steps_of(wf).select { |_, s| s["uses"].to_s.start_with?("dtolnay/rust-toolchain@") }
+  tc.each do |jn, s|
+    check("#{name}/#{jn}: rust-toolchain installs the rust-toolchain.toml version",
+          pinned_rust && (s["with"] || {})["toolchain"].to_s == pinned_rust, (s["with"] || {})["toolchain"].inspect)
+  end
+  %w[id-token attestations].each do |perm|
+    (wf["jobs"] || {}).each do |jn, j|
+      next unless j["permissions"].is_a?(Hash) && j["permissions"].key?(perm)
+      check("#{name}/#{jn}: #{perm} permission only on release.yml/attest", name == "release.yml" && jn == "attest")
     end
   end
 end
@@ -89,8 +120,25 @@ if rel
     check("#{j} needs verify", n.include?("verify"), n.inspect)
   end
   check("release job has contents: write", jobs["release"]["permissions"] == { "contents" => "write" })
-  others = jobs.reject { |k, _| k == "release" }
+  others = jobs.reject { |k, _| %w[release attest].include?(k) }
   check("no other job requests write", others.values.none? { |j| j["permissions"].to_s.include?("write") })
+  # --- provenance attestation ---
+  at = jobs["attest"]
+  check("attest job exists", at.is_a?(Hash))
+  if at
+    check("attest job permissions are exactly contents: read, id-token: write, attestations: write",
+          at["permissions"] == { "contents" => "read", "id-token" => "write", "attestations" => "write" }, at["permissions"].inspect)
+    check("attest job needs build", Array(at["needs"]).include?("build"))
+    ap = (at["steps"] || []).find { |s| s["uses"].to_s.start_with?("actions/attest-build-provenance@") }
+    check("attest job uses SHA-pinned actions/attest-build-provenance", ap && ap["uses"] =~ /@[0-9a-f]{40}\z/)
+    check("attestation covers every release archive", ap && (ap["with"] || {})["subject-path"] == "dist/mobhook-*.tar.gz")
+    check("attest job verifies per-artifact checksums first",
+          (at["steps"] || []).map { |s| s["run"].to_s }.join.include?("shasum -a 256 -c"))
+    check("attest job has no secrets", at.to_s !~ /secrets\./)
+  end
+  check("release job waits for attestation", Array(jobs["release"]["needs"]).include?("attest"))
+  check("release.yml has no build cache (no rust-cache / actions/cache)",
+        steps_of(rel).none? { |_, s| s["uses"].to_s =~ %r{\A(Swatinem/rust-cache|actions/cache)@} })
   v = jobs["verify"]["steps"]
   check("verify checkout uses fetch-depth: 0",
         v.any? { |s| s["uses"].to_s.start_with?("actions/checkout@") && (s["with"] || {})["fetch-depth"] == 0 })
@@ -103,7 +151,8 @@ if rel
   check("tap checkout has persist-credentials: false", tap && tap["with"]["persist-credentials"] == false)
   hb = jobs["update-homebrew"]["steps"].map { |s| s["run"].to_s }.join("\n")
   check("homebrew job uses render-formula.sh", hb.include?("render-formula.sh"))
-  check("homebrew job verifies SHA256SUMS", hb.include?("-c SHA256SUMS"))
+  check("homebrew job verifies tarballs against the SHA256SUMS this run published",
+        hb.include?('shasum -a 256 -c "$RUNNER_TEMP/SHA256SUMS.expected"'))
   check("homebrew push uses GIT_ASKPASS", hb.include?("GIT_ASKPASS"))
   check("homebrew job does not set -x / echo token", !hb.include?("set -x") && hb !~ /echo[^\n]*TAP_TOKEN/)
   check("no formula heredoc left in workflow", !hb.include?("<<EOF") && !hb.include?("class Mobhook"))
@@ -147,12 +196,72 @@ if rel
     end
   end
   inst = jobs["build"]["steps"].find { |s| s["name"] == "Install cross" }
+  check("cross installed by full commit --rev, not a movable --tag",
+        inst && inst["run"] =~ /--rev [0-9a-f]{40}(\s|\z)/ && !inst["run"].include?("--tag"), inst && inst["run"])
+  cross_toml = File.join(root, "Cross.toml")
+  cross_txt = File.exist?(cross_toml) ? File.read(cross_toml) : ""
+  jobs["build"]["strategy"]["matrix"]["include"].select { |m| m["use-cross"] }.each do |m|
+    sect = cross_txt[/^\[target\.#{Regexp.escape(m["target"])}\]\s*\nimage\s*=\s*"([^"]+)"/, 1]
+    check("Cross.toml pins the #{m["target"]} image by sha256 digest", sect.to_s =~ /@sha256:[0-9a-f]{64}\z/, sect.inspect)
+  end
   check("cross installed with --locked and a --tag/--rev",
         inst && inst["run"].include?("--locked") && inst["run"] =~ /--(tag|rev) \S+/)
   b = jobs["build"]["steps"].map { |s| s["run"].to_s }.join("\n")
   check("release build uses --locked", b.scan("build --release --locked").length == 2)
   tc = steps_of(rel).select { |_, s| s["uses"].to_s.start_with?("dtolnay/rust-toolchain@") }
-  check("rust-toolchain passes toolchain: stable explicitly", !tc.empty? && tc.all? { |_, s| (s["with"] || {})["toolchain"] == "stable" })
+  check("rust-toolchain action present in release.yml", !tc.empty?)
+  # --- SHA256SUMS handed from release to update-homebrew ---
+  sums = jobs["release"]["steps"].find { |s| s["id"] == "sums" }
+  check("release job exposes sha256sums output",
+        jobs["release"]["outputs"] == { "sha256sums" => "${{ steps.sums.outputs.sha256sums }}" }, jobs["release"]["outputs"].inspect)
+  hbv = jobs["update-homebrew"]["steps"].find { |s| s["run"].to_s.include?("render-formula.sh") }
+  check("update-homebrew receives SHA256SUMS from the release job via env",
+        hbv && (hbv["env"] || {})["EXPECTED_SUMS"] == "${{ needs.release.outputs.sha256sums }}", hbv && hbv["env"].inspect)
+  check("update-homebrew compares the downloaded SHA256SUMS byte-for-byte", hbv && hbv["run"].include?("cmp -s"))
+  # Behavioural: release `sums` step -> GITHUB_OUTPUT -> update-homebrew verify step.
+  if sums && hbv
+    require "tmpdir"
+    require "open3"
+    targets = %w[aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl]
+    Dir.mktmpdir do |d|
+      dist = File.join(d, "dist")
+      Dir.mkdir(dist)
+      targets.each do |t|
+        f = "mobhook-#{t}.tar.gz"
+        File.write(File.join(dist, f), "archive #{t}\n")
+        o, = Open3.capture2("shasum", "-a", "256", f, chdir: dist)
+        File.write(File.join(dist, "#{f}.sha256"), o)
+      end
+      out = File.join(d, "gh_output")
+      File.write(out, "")
+      _o, e, st = Open3.capture3({ "GITHUB_OUTPUT" => out }, "bash", "-e", "-c", sums["run"], chdir: d)
+      check("sums step runs on good artifacts", st.success?, e.strip)
+      raw = File.read(out)
+      expected = raw[/^sha256sums<<(\S+)\n(.*?)\n\1\n/m, 2]
+      check("sums step writes a heredoc sha256sums output equal to SHA256SUMS",
+            expected && expected + "\n" == File.read(File.join(dist, "SHA256SUMS")), raw)
+      ws = File.join(d, "ws")
+      FileUtils.mkdir_p(File.join(ws, ".github", "scripts"))
+      File.write(File.join(ws, ".github", "scripts", "render-formula.sh"), "#!/usr/bin/env bash\necho rendered \"$@\" > \"$GITHUB_WORKSPACE/rendered\"\n")
+      run_hb = lambda do |sums_content, expected_env|
+        assets = File.join(d, "rt", "assets")
+        FileUtils.rm_rf(File.join(d, "rt"))
+        FileUtils.mkdir_p(assets)
+        targets.each { |t| FileUtils.cp(File.join(dist, "mobhook-#{t}.tar.gz"), assets) }
+        File.write(File.join(assets, "SHA256SUMS"), sums_content)
+        FileUtils.rm_f(File.join(ws, "rendered"))
+        env = { "RUNNER_TEMP" => File.join(d, "rt"), "GITHUB_WORKSPACE" => ws, "RELEASE_TAG" => "v9.9.9",
+                "EXPECTED_SUMS" => expected_env.to_s }
+        _o2, _e2, st2 = Open3.capture3(env, "bash", "-e", "-c", hbv["run"])
+        [st2.success?, File.exist?(File.join(ws, "rendered"))]
+      end
+      good = File.read(File.join(dist, "SHA256SUMS"))
+      check("homebrew verify passes when release SHA256SUMS matches the job output", run_hb.call(good, expected) == [true, true])
+      tampered = good.sub(/\A[0-9a-f]/) { |c| c == "0" ? "1" : "0" }
+      check("homebrew verify fails when the release SHA256SUMS was swapped", run_hb.call(tampered, expected) == [false, false])
+      check("homebrew verify fails when the release job output is empty", run_hb.call(good, "") == [false, false])
+    end
+  end
 end
 
 # --- ci.yml -----------------------------------------------------------------
@@ -196,7 +305,19 @@ if ci
     check("audit does not escalate warnings (no --deny warnings/unmaintained/yanked)",
           ar.none? { |r| r =~ /--deny|-D\s|deny\s*=/ })
   end
-  others = ci["jobs"].reject { |k, _| k == "audit" }
+  aa = ci["jobs"]["audit-alert"]
+  check("audit-alert job exists", aa.is_a?(Hash))
+  if aa
+    check("audit-alert runs only when a scheduled audit failed",
+          aa["if"].to_s.include?("failure()") && aa["if"].to_s.include?("github.event_name == 'schedule'"), aa["if"].inspect)
+    check("audit-alert needs audit", Array(aa["needs"]).include?("audit"))
+    check("audit-alert permissions are exactly issues: write", aa["permissions"] == { "issues" => "write" }, aa["permissions"].inspect)
+    check("audit-alert does not check out code", (aa["steps"] || []).none? { |s| s["uses"] })
+    check("audit-alert filters issue lines to advisory ID + crate",
+          (aa["steps"] || []).map { |s| s["run"].to_s }.join.include?("^RUSTSEC-[0-9]{4}-[0-9]{4} [A-Za-z0-9_-]+$"))
+    check("audit job exports findings for the alert", ci["jobs"]["audit"]["outputs"].to_h.key?("findings"))
+  end
+  others = ci["jobs"].reject { |k, _| %w[audit audit-alert].include?(k) }
   check("other ci jobs keep default read-only permissions (no job-level override)",
         others.values.none? { |j| j.key?("permissions") })
 end
@@ -209,6 +330,18 @@ if dep.is_a?(Hash)
     check("dependabot covers #{eco} weekly", u && u["schedule"]["interval"] == "weekly")
   end
   check("dependabot version 2", dep["version"] == 2)
+  %w[github-actions cargo].each do |eco|
+    u = ups.find { |x| x["package-ecosystem"] == eco } || {}
+    g = (u["groups"] || {}).values
+    check("dependabot #{eco} groups security updates", g.any? { |x| x["applies-to"] == "security-updates" })
+  end
+end
+
+# --- CODEOWNERS -------------------------------------------------------------
+co_path = File.join(root, ".github", "CODEOWNERS")
+co = File.exist?(co_path) ? File.read(co_path).lines.map(&:strip).reject { |l| l.empty? || l.start_with?("#") } : []
+%w[/.github/ /presets/ /Cargo.toml /Cargo.lock /SECURITY.md].each do |pth|
+  check("CODEOWNERS covers #{pth}", co.any? { |l| l.split.first == pth && l.split.length >= 2 })
 end
 
 puts "workflow-checks: #{$pass} passed, #{$fail} failed"
