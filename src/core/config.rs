@@ -4,8 +4,11 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-use super::net::validate_remote_url;
-use super::validate::{is_supported_hook_type, is_valid_hook_name, SUPPORTED_HOOK_TYPES};
+use super::net::{archive_kind, validate_remote_url};
+use super::validate::{
+    is_sha256_hex, is_supported_hook_type, is_valid_hook_name, validate_remote_ref,
+    SUPPORTED_HOOK_TYPES,
+};
 
 /// Hook execution mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -28,6 +31,34 @@ pub struct RemoteConfig {
     pub url: String,
     #[serde(rename = "ref", default = "default_ref")]
     pub ref_: String,
+    /// SHA-256 of the archive, required for .tar.gz / .tgz remotes.
+    #[serde(default)]
+    pub sha256: Option<String>,
+}
+
+impl RemoteConfig {
+    /// URL scheme and credentials, ref syntax, and the archive checksum.
+    pub fn validate(&self) -> Result<()> {
+        validate_remote_url(&self.url).context("Invalid remote.url in mobhook.yaml")?;
+        validate_remote_ref(&self.ref_).context("Invalid remote.ref in mobhook.yaml")?;
+        if let Some(sha) = &self.sha256 {
+            if !is_sha256_hex(sha) {
+                anyhow::bail!("Invalid remote.sha256 in mobhook.yaml: expected 64 hex characters");
+            }
+        }
+        let is_archive = archive_kind(&self.url).context("Invalid remote.url in mobhook.yaml")?;
+        if is_archive.is_some() && self.sha256.is_none() {
+            anyhow::bail!(
+                "remote.sha256 is required for archive remotes (.tar.gz/.tgz) in mobhook.yaml: \
+                 set it to the SHA-256 of the archive (e.g. `shasum -a 256 rules.tar.gz`)"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn is_archive(&self) -> bool {
+        matches!(archive_kind(&self.url), Ok(Some(_)))
+    }
 }
 
 fn default_ref() -> String {
@@ -149,11 +180,19 @@ impl MobhookConfig {
                         entry.name
                     );
                 }
+                // .mobhook/<hook-type> is the generated hook file, so a step
+                // directory with the same name would collide with it.
+                if is_supported_hook_type(&entry.name) {
+                    anyhow::bail!(
+                        "Invalid step name {:?} under '{hook_type}': it is a git hook type name; choose another name",
+                        entry.name
+                    );
+                }
             }
         }
 
         if let Some(remote) = &self.remote {
-            validate_remote_url(&remote.url).context("Invalid remote.url in mobhook.yaml")?;
+            remote.validate()?;
         }
 
         Ok(())
@@ -184,14 +223,18 @@ impl MobhookConfig {
 
 # Global hook execution mode: "blocking" (default) or "warning"
 # - blocking: exit 1 and abort the git operation on any hook failure
-# - warning: print a warning but always exit 0 (non-blocking)
+# - warning: print a warning and continue (non-blocking); a missing or
+#   non-executable step script (exit 126/127) still blocks
 # Per-entry mode can override this globally (see hooks section below).
-mode: warning
+mode: blocking
 
-# Optional: sync preset rules from a remote git repo.
+# Optional: sync preset rules from a remote git repo (used by `mobhook fetch`).
+# Pin ref to a full commit SHA; branch and tag names can move.
 # remote:
 #   url: https://github.com/your-org/mobhook-rules.git
-#   ref: main
+#   ref: 0123456789abcdef0123456789abcdef01234567
+# Archive remotes (.tar.gz/.tgz) must also pin the archive checksum:
+#   sha256: <64 hex characters>
 
 # Hook definitions - each key is a git hook type.
 # Short form (string, inherits global mode) or long form (mapping with per-entry mode).
