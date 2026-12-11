@@ -50,8 +50,10 @@
 #                           commit message are removed
 #   signing-files.json      signing-material file names found
 #   mobsfscan-report.json   findings; matched source text (match_string) removed
-#   scan-summary.json       machine-readable summary (status "error" when the
-#                           run aborted before finishing)
+#   scan-summary.json       machine-readable summary; "status" is pass (no
+#                           findings), warn (non-blocking findings, exit 0),
+#                           fail (blocking findings, exit 1) or error (scanner
+#                           error or aborted run, exit 1)
 #
 # Gate integrity (residual risk): by default the config files live in the
 # scanned repository, so a change under review can also weaken its own gate
@@ -192,12 +194,19 @@ fatal() {
 
 command -v git >/dev/null 2>&1 || fatal "git is required but not installed."
 command -v jq >/dev/null 2>&1 || fatal "jq is required (to read the scan reports) but not installed. Preinstall it on this machine."
+command -v perl >/dev/null 2>&1 || fatal "perl is required (keystore content and path-collision checks) but not installed. Preinstall it on this machine."
+
+# semgrep must not phone home (update check, metrics); Python must never put
+# the current directory or a script's directory first on sys.path.
+export SEMGREP_ENABLE_VERSION_CHECK=0 SEMGREP_SEND_METRICS=off PYTHONSAFEPATH=1
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 SCAN_DIR="${SCAN_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}"
 # Physical paths (pwd -P) so in-repo/central config detection and path
 # stripping also work through symlinks (e.g. macOS /var -> /private/var)
-SCAN_DIR="$(cd "$SCAN_DIR" && pwd -P)" || fatal "SCAN_DIR does not exist."
+if ! SCAN_DIR="$(cd "$SCAN_DIR" && pwd -P)"; then
+    fatal "SCAN_DIR does not exist."
+fi
 git -C "$SCAN_DIR" rev-parse -q --verify 'HEAD^{commit}' >/dev/null 2>&1 \
     || fatal "SCAN_DIR is not a git checkout with a HEAD commit."
 
@@ -348,8 +357,11 @@ install_gitleaks() {
 }
 
 # Prints "X.Y" for a Python interpreter, or nothing.
+# Every Python call runs isolated (-I: no cwd/script dir on sys.path, PYTHON*
+# variables ignored) and from the private work dir, never from the scanned
+# repo: a committed pip/ or sitecustomize.py must not be importable.
 python_minor() {
-    "$1" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true
+    ( cd "$WORK_DIR" && "$1" -I -c 'import sys; print("%d.%d" % sys.version_info[:2])' ) 2>/dev/null || true
 }
 
 is_supported_python() {
@@ -412,8 +424,8 @@ venv_tool_version() {
     local out=""
     [ -x "$1" ] || return 0
     case "$(basename "$1")" in
-        semgrep) out="$(PATH="$PY_VENV/bin:$PATH" "$1" --version 2>/dev/null || true)" ;;
-        mobsfscan) out="$(PATH="$PY_VENV/bin:$PATH" "$1" --version 2>&1 || true)" ;;
+        semgrep) out="$(cd "$WORK_DIR" || exit 1; PATH="$PY_VENV/bin:$PATH" "$1" --version 2>/dev/null)" || true ;;
+        mobsfscan) out="$(cd "$WORK_DIR" || exit 1; PATH="$PY_VENV/bin:$PATH" "$1" --version 2>&1)" || true ;;
     esac
     printf '%s\n' "$out" | grep -oE '[0-9]+(\.[0-9]+)+' | head -1 || true
 }
@@ -434,10 +446,10 @@ install_python_tools() {
     find_compatible_python
     echo "[Install] semgrep $SEMGREP_VERSION + mobsfscan $MOBSFSCAN_VERSION (hash-locked, Python $(python_minor "$PYTHON_BIN"))..."
     rm -rf "$PY_VENV"
-    "$PYTHON_BIN" -m venv "$PY_VENV" \
+    ( cd "$WORK_DIR" && "$PYTHON_BIN" -I -m venv "$PY_VENV" ) \
         || fatal "Could not create a Python venv (on Debian/Ubuntu install the python3-venv package)."
-    "$PY_VENV/bin/python" -m pip install --disable-pip-version-check --no-input \
-        --require-hashes --no-deps --only-binary=:all: -r "$PY_LOCK_FILE" \
+    ( cd "$WORK_DIR" && "$PY_VENV/bin/python" -I -m pip install --disable-pip-version-check --no-input \
+        --require-hashes --no-deps --only-binary=:all: -r "$PY_LOCK_FILE" ) \
         || fatal "Hash-locked install of semgrep/mobsfscan failed."
     echo "$PY_LOCK_SHA" > "$PY_VENV/.mobhook-lock-sha256"
 }
@@ -447,6 +459,12 @@ python_tools_verified || install_python_tools
 
 echo "[Tools] Pinned scanners ($SECURITY_TOOLS_DIR):"
 gitleaks_verified || fatal "gitleaks in the tool cache does not match the pinned binary SHA-256."
+# Run a private copy (work dir, mode 700), re-verified before every run, so a
+# later change in the shared cache cannot swap the binary under the scan.
+mkdir -p "$WORK_DIR/bin"
+cp "$GITLEAKS" "$WORK_DIR/bin/gitleaks"
+GITLEAKS="$WORK_DIR/bin/gitleaks"
+gitleaks_verified || fatal "gitleaks copy does not match the pinned binary SHA-256."
 echo "  ✅ gitleaks $GITLEAKS_VERSION (binary SHA-256 verified)"
 python_tools_verified || fatal "semgrep/mobsfscan in the tool cache do not match the pinned versions and lock."
 echo "  ✅ semgrep $SEMGREP_VERSION, mobsfscan $MOBSFSCAN_VERSION (hash-locked venv)"
@@ -583,9 +601,40 @@ fi
 # and no .gitattributes processing (working-tree-encoding, filters, eol,
 # export-ignore), which could otherwise re-encode content past the scanners.
 
-# export_tree <tree-ish> <dest>
+# Paths that collide on a case-insensitive or Unicode-normalising file system
+# (macOS: lib/Config.dart vs lib/config.dart) would overwrite each other in an
+# export. Prints every member of each collision group, "<sha>\t<path>\0".
+# shellcheck disable=SC2016  # perl program
+PERL_COLLISIONS='
+use strict; use warnings; use Encode qw(decode); use Unicode::Normalize qw(NFC);
+local $/ = "\0"; my (%group, @order);
+while (my $e = <STDIN>) {
+    chomp $e;
+    my ($meta, $path) = split /\t/, $e, 2;
+    my ($mode, $type, $sha) = split / /, $meta;
+    next unless defined $path && $type eq "blob" && $mode ne "120000";
+    my $key = lc NFC(decode("UTF-8", $path));
+    push @order, $key unless $group{$key};
+    push @{ $group{$key} }, "$sha\t$path";
+}
+for my $k (@order) { next if @{ $group{$k} } < 2; print "$_\0" for @{ $group{$k} }; }
+'
+
+# parent_dir <path>: directory part of a repo path ("." for top level); no
+# dirname(1), which takes a leading "-" for an option
+parent_dir() {
+    case "$1" in
+        */*) printf '%s' "${1%/*}" ;;
+        *) printf '.' ;;
+    esac
+}
+
+# export_tree <tree-ish> <dest>: also sets EXPORT_EXTRA_DIRS, one directory per
+# member of a path collision (each holds just that file, at its repo path)
+EXPORT_EXTRA_DIRS=()
 export_tree() {
-    local treeish="$1" dest="$2" empty idx entry meta path mode type sha
+    local treeish="$1" dest="$2" empty idx entry meta path mode type sha i=0 extra
+    EXPORT_EXTRA_DIRS=()
     mkdir -p "$dest"
     empty="$(git -C "$SCAN_DIR" hash-object -t tree /dev/null)"
     idx="$(mktemp "$WORK_DIR/index.XXXXXX")"
@@ -602,11 +651,27 @@ export_tree() {
             meta="${entry%%$'\t'*}"
             path="${entry#*$'\t'}"
             read -r mode type sha <<< "$meta"
-            [ "$type" = blob ] && [ "$mode" != 120000 ] || continue
+            if [ "$type" != blob ] || [ "$mode" = 120000 ]; then
+                continue
+            fi
             case "/$path/" in */../*|*/./*|//*) return 1 ;; esac
-            mkdir -p "$dest/$(dirname "$path")"
+            mkdir -p "$dest/$(parent_dir "$path")"
             git -C "$SCAN_DIR" cat-file blob "$sha" > "$dest/$path" || return 1
         done < "$idx"
+    fi
+    git -C "$SCAN_DIR" ls-tree -r -z --full-tree "$treeish" | perl -e "$PERL_COLLISIONS" > "$idx" || return 1
+    while IFS= read -r -d '' entry; do
+        i=$((i + 1))
+        sha="${entry%%$'\t'*}"
+        path="${entry#*$'\t'}"
+        case "/$path/" in */../*|*/./*|//*) return 1 ;; esac
+        extra="${dest}-collision-$i"
+        mkdir -p "$extra/$(parent_dir "$path")"
+        git -C "$SCAN_DIR" cat-file blob "$sha" > "$extra/$path" || return 1
+        EXPORT_EXTRA_DIRS+=("$extra")
+    done < "$idx"
+    if [ "$i" -gt 0 ]; then
+        echo "[Tree] $i path(s) collide on a case-insensitive file system: each is scanned separately"
     fi
 }
 
@@ -617,6 +682,7 @@ if ! export_tree HEAD "$TREE_DIR"; then
     scan_error "could not export the tracked tree of HEAD"
 fi
 mkdir -p "$TREE_DIR"
+TREE_EXTRA_DIRS=(${EXPORT_EXTRA_DIRS[@]+"${EXPORT_EXTRA_DIRS[@]}"})
 
 # ─── [1/3] gitleaks — secret detection ──────────────────────────────────────
 
@@ -634,6 +700,10 @@ run_gitleaks() {
     local label="$1" dir="$2" report="$3" rc=0 log
     shift 3
     log="$(mktemp "$WORK_DIR/gitleaks-log.XXXXXX")"
+    if ! gitleaks_verified; then
+        scan_error "gitleaks ($label): binary no longer matches the pinned SHA-256: not run"
+        return 1
+    fi
     local args=("$@" --redact --no-banner --report-format json --report-path "$report")
     [ -n "$GITLEAKS_CONFIG" ] && args+=(--config "$GITLEAKS_CONFIG")
     ( cd "$dir" && "$GITLEAKS" "${args[@]}" ) > "$log" 2>&1 || rc=$?
@@ -673,20 +743,29 @@ if [ -n "$RANGE" ]; then
 fi
 echo '[]' > "$WORK_DIR/gl-history-0.json"
 for f in "$WORK_DIR"/gl-history-*.json; do usable_report "$f"; done
+echo '[]' > "$WORK_DIR/gl-tree-0.json"
 if [ "$TREE_OK" = true ]; then
-    run_gitleaks "tracked tree" "$TREE_DIR" "$WORK_DIR/gl-tree.json" \
+    run_gitleaks "tracked tree" "$TREE_DIR" "$WORK_DIR/gl-tree-1.json" \
         dir . || GITLEAKS_FAILED=true
+    T=1
+    for extra in ${TREE_EXTRA_DIRS[@]+"${TREE_EXTRA_DIRS[@]}"}; do
+        T=$((T + 1))
+        run_gitleaks "tracked tree, colliding path" "$extra" "$WORK_DIR/gl-tree-$T.json" \
+            dir . || GITLEAKS_FAILED=true
+    done
 fi
-usable_report "$WORK_DIR/gl-tree.json"
+for f in "$WORK_DIR"/gl-tree-*.json; do usable_report "$f"; done
+jq -s 'add' "$WORK_DIR"/gl-history-*.json > "$WORK_DIR/gl-history.json"
+jq -s 'add' "$WORK_DIR"/gl-tree-*.json > "$WORK_DIR/gl-tree.json"
 
 # Defence in depth: keep only what locates a finding. Secret/Match/Line could
 # still carry part of a secret (a rule whose capture group is not the whole
 # secret); Author/Email and the commit Message (Signed-off-by,
 # Co-Authored-By trailers) are personal data.
-jq -s '(.[0:-1] | add | map(. + {ScanScope: "history"}) | unique_by(.Fingerprint // tostring))
-       + (.[-1] | map(. + {ScanScope: "tree"}))
+jq -s '(.[0] | map(. + {ScanScope: "history"}) | unique_by(.Fingerprint // tostring))
+       + (.[1] | map(. + {ScanScope: "tree"}))
        | map(del(.Match, .Line, .Author, .Email, .Message) | .Secret = "REDACTED")' \
-    "$WORK_DIR"/gl-history-*.json "$WORK_DIR/gl-tree.json" > "$GITLEAKS_JSON"
+    "$WORK_DIR/gl-history.json" "$WORK_DIR/gl-tree.json" > "$GITLEAKS_JSON"
 GITLEAKS_ISSUES="$(jq 'length' "$GITLEAKS_JSON")"
 
 GITLEAKS_SUMMARY="No findings."
@@ -716,9 +795,11 @@ GL_DURATION=$(( $(date +%s) - GL_START ))
 #   - by name: added anywhere in BASE..HEAD (--diff-filter=A per commit, so an
 #     added-then-deleted file still counts; --cc also lists files added by a
 #     merge commit itself) or tracked in HEAD; trailing whitespace and one
-#     encoding suffix (.b64 .base64 .txt) are ignored
-#   - by content: any blob in those commits that starts with the Java
-#     KeyStore (FEEDFEED) or JCEKS (CECECECE) magic, whatever its name
+#     wrapper suffix (.b64 .base64 .txt .zip .gz .bak .old .orig) are ignored
+#   - by content: every blob new in BASE..HEAD or tracked in HEAD (up to 1 MiB,
+#     each blob read once, in one `git cat-file --batch` stream) is checked
+#     for Java KeyStore (FEEDFEED), JCEKS (CECECECE) and PKCS#12 DER
+#     (30 82 .. .. 02 01 03) headers, raw or base64-encoded
 
 echo ""
 echo "[2/3] Signing material (.jks .keystore .bks .jceks .p12 .pfx .p8 .mobileprovision, keystore content)..."
@@ -729,7 +810,7 @@ is_signing_file() {
     n="${n%"${n##*[![:space:]]}"}"
     shopt -s nocasematch
     case "$n" in
-        *.b64|*.base64|*.txt) n="${n%.*}"; n="${n%"${n##*[![:space:]]}"}" ;;
+        *.b64|*.base64|*.txt|*.zip|*.gz|*.bak|*.old|*.orig) n="${n%.*}"; n="${n%"${n##*[![:space:]]}"}" ;;
     esac
     case "$n" in
         *.jks|*.keystore|*.bks|*.jceks|*.p12|*.pfx|*.p8|*.mobileprovision) rc=0 ;;
@@ -748,36 +829,87 @@ collect_signing_files() {  # reads NUL-separated paths on stdin
     done
 }
 
-# collect_keystore_blobs <file listing commits>: blobs starting with keystore magic
-collect_keystore_blobs() {
-    local hit magic
-    [ -s "$1" ] || return 0
-    # One git grep over all listed commits finds candidates (a line starting
-    # with the magic); the first four bytes of each candidate are then checked.
-    LC_ALL=C xargs git -C "$SCAN_DIR" grep -l -z -e $'^\xfe\xed\xfe\xed' -e $'^\xce\xce\xce\xce' < "$1" \
-        > "$WORK_DIR/magic.z" 2>/dev/null || true
-    while IFS= read -r -d '' hit; do
-        magic="$(git -C "$SCAN_DIR" cat-file blob "$hit" 2>/dev/null | head -c 4 | od -An -tx1 | tr -d ' \n' || true)"
-        case "$magic" in
-            feedfeed|cececece)
-                jq -n --arg n "${hit#*:}" '$n + " (keystore content)"' >> "$WORK_DIR/signing.lst" ;;
-        esac
-    done < "$WORK_DIR/magic.z"
+# Reads a `git cat-file --batch` stream; prints "<sha>\t<kind>" for each blob
+# whose first bytes are a keystore header, then "#checked\t<count>". Only the
+# first 64 bytes of each blob are kept in memory.
+# shellcheck disable=SC2016  # perl program
+PERL_KEYSTORES='
+use strict; use warnings; use MIME::Base64 qw(decode_base64);
+binmode STDIN; binmode STDOUT;
+sub p12 { my $b = shift; length($b) >= 7 && substr($b, 0, 2) eq "\x30\x82" && substr($b, 4, 3) eq "\x02\x01\x03" }
+sub kind {
+    my $b = shift;
+    return "Java KeyStore" if substr($b, 0, 4) eq "\xFE\xED\xFE\xED";
+    return "JCEKS keystore" if substr($b, 0, 4) eq "\xCE\xCE\xCE\xCE";
+    return "PKCS#12 keystore" if p12($b);
+    (my $t = $b) =~ s/^\s+//;
+    return "base64 Java KeyStore" if $t =~ m{^/u3\+7};
+    return "base64 JCEKS keystore" if $t =~ m{^zs7O};
+    return "base64 PKCS#12 keystore" if $t =~ m{^(MII[A-Za-z0-9+/]{9})} && p12(decode_base64($1));
+    return "";
+}
+my $n = 0;
+while (defined(my $h = <STDIN>)) {
+    chomp $h;
+    my ($sha, $type, $size) = split / /, $h;
+    next unless defined $size;
+    my $head = "";
+    my $want = $size < 64 ? $size : 64;
+    die "short read\n" unless read(STDIN, $head, $want) == $want;
+    my $left = $size - $want;
+    while ($left > 0) {
+        my $r = read(STDIN, my $junk, $left > 65536 ? 65536 : $left);
+        die "short read\n" unless $r;
+        $left -= $r;
+    }
+    read(STDIN, my $nl, 1);
+    $n++;
+    my $k = kind($head);
+    print "$sha\t$k\n" if $k;
+}
+print "#checked\t$n\n";
+'
+
+# check_keystore_content <file of "<sha> <path>" lines>: appends findings to
+# signing.lst; KEYSTORE_BLOBS_CHECKED = number of distinct blobs read
+KEYSTORE_BLOBS_CHECKED=0
+check_keystore_content() {
+    local cands="$1" sha kind path
+    cut -d' ' -f1 "$cands" \
+        | git -C "$SCAN_DIR" cat-file --batch-check='%(objectname) %(objecttype) %(objectsize)' \
+        | awk '$2 == "blob" && $3 >= 4 && $3 <= 1048576 { print $1 }' | sort -u > "$WORK_DIR/blobs.txt" \
+        || return 1
+    git -C "$SCAN_DIR" cat-file --batch < "$WORK_DIR/blobs.txt" | perl -e "$PERL_KEYSTORES" > "$WORK_DIR/keystores.txt" \
+        || return 1
+    while IFS=$'\t' read -r sha kind; do
+        if [ "$sha" = "#checked" ]; then
+            KEYSTORE_BLOBS_CHECKED="$kind"
+            continue
+        fi
+        path="$(awk -v s="$sha" '$1 == s { print substr($0, length(s) + 2); exit }' "$cands")"
+        jq -n --arg n "${path:-$sha}" --arg k "$kind" '$n + " (" + $k + ")"' >> "$WORK_DIR/signing.lst"
+    done < "$WORK_DIR/keystores.txt"
 }
 
+: > "$WORK_DIR/content-cands.txt"
 if [ -n "$RANGE" ]; then
     git -C "$SCAN_DIR" log -z --format= --name-only --diff-filter=A --no-renames --cc "$RANGE" \
         > "$WORK_DIR/added.z" || scan_error "git log failed while listing files added in the range"
     collect_signing_files < "$WORK_DIR/added.z"
-    git -C "$SCAN_DIR" rev-list "$RANGE" > "$WORK_DIR/magic-revs.txt"
-else
-    : > "$WORK_DIR/magic-revs.txt"
+    # every object new in the range (each blob once, whatever the commit count)
+    git -C "$SCAN_DIR" rev-list --objects "$RANGE" >> "$WORK_DIR/content-cands.txt" \
+        || scan_error "git rev-list failed while listing objects of the range"
 fi
 git -C "$SCAN_DIR" ls-tree -r -z --name-only HEAD > "$WORK_DIR/tracked.z" \
     || scan_error "git ls-tree failed while listing tracked files"
 collect_signing_files < "$WORK_DIR/tracked.z"
-echo "$HEAD_SHA" >> "$WORK_DIR/magic-revs.txt"
-collect_keystore_blobs "$WORK_DIR/magic-revs.txt"
+git -C "$SCAN_DIR" ls-tree -r HEAD | awk -F'\t' '{ split($1, m, " "); if (m[2] == "blob") print m[3] " " $2 }' \
+    >> "$WORK_DIR/content-cands.txt"
+if check_keystore_content "$WORK_DIR/content-cands.txt"; then
+    echo "  content-checked $KEYSTORE_BLOBS_CHECKED blob(s) for keystore headers"
+else
+    scan_error "keystore content check failed"
+fi
 
 jq -s 'unique' "$WORK_DIR/signing.lst" > "$SIGNING_JSON"
 SIGNING_ISSUES="$(jq 'length' "$SIGNING_JSON")"
@@ -815,10 +947,20 @@ print_stderr_tail() {
 
 if [ "$TREE_OK" = true ]; then
     MS_EXIT=0
-    MS_ARGS=(. --json)
-    [ -n "$MOBSF_CONFIG" ] && MS_ARGS+=(--config "$MOBSF_CONFIG")
+    # Run from the private work dir (not inside the scanned tree) on relative
+    # paths: the tree, plus one dir per colliding path
+    MS_ARGS=(tree)
+    MS_PREFIXES=("$TREE_DIR/" "tree/")
+    for extra in ${TREE_EXTRA_DIRS[@]+"${TREE_EXTRA_DIRS[@]}"}; do
+        MS_ARGS+=("${extra#"$WORK_DIR"/}")
+        MS_PREFIXES+=("$extra/" "${extra#"$WORK_DIR"/}/")
+    done
+    MS_ARGS+=(--json)
+    if [ -n "$MOBSF_CONFIG" ]; then
+        MS_ARGS+=(--config "$MOBSF_CONFIG")
+    fi
     # Only this process gets the venv first on PATH: mobsfscan runs `semgrep`
-    ( cd "$TREE_DIR" && PATH="$PY_VENV/bin:$PATH" "$MOBSFSCAN" "${MS_ARGS[@]}" ) \
+    ( cd "$WORK_DIR" && PATH="$PY_VENV/bin:$PATH" "$MOBSFSCAN" "${MS_ARGS[@]}" ) \
         > "$MS_RAW" 2> "$MS_ERR" || MS_EXIT=$?
     print_stderr_tail
 
@@ -827,11 +969,15 @@ if [ "$TREE_OK" = true ]; then
     # Errors that are plain strings (e.g. "semgrep not found") or have level
     # "error" mean (part of) the scan did not run: fail closed.
     if jq -e 'type == "object" and (.results | type == "object")' "$MS_RAW" >/dev/null 2>&1; then
-        jq --arg w "$TREE_DIR/" '
-            def rel: if type == "string" then ltrimstr($w) | ltrimstr("./") else . end;
+        jq --args '
+            def rel: if type == "string" then
+                    ltrimstr("./") as $s
+                    | ([$ARGS.positional[] | select(. as $x | $s | startswith($x))] | first) as $m
+                    | if $m then $s | ltrimstr($m) else $s end
+                else . end;
             walk(if type == "object" then del(.match_string)
                    | (if has("file_path") then .file_path |= rel else . end)
-                 else . end)' "$MS_RAW" > "$MOBSFSCAN_JSON"
+                 else . end)' "${MS_PREFIXES[@]}" < "$MS_RAW" > "$MOBSFSCAN_JSON"
         MOBSFSCAN_ISSUES="$(jq '[.results[] | (.files // []) | length] | add // 0' "$MOBSFSCAN_JSON")"
         MS_FATAL_ERRORS="$(jq '[(.errors // [])[] | select(type == "string" or (type == "object" and ((.level // "") | ascii_downcase) == "error"))] | length' "$MOBSFSCAN_JSON")"
         if [ "$MS_FATAL_ERRORS" -gt 0 ]; then
@@ -856,7 +1002,11 @@ if [ "$MOBSFSCAN_ISSUES" -gt 0 ]; then
         | group_by(.value.metadata.severity // "UNKNOWN")
         | map({key: (.[0].value.metadata.severity // "UNKNOWN"), value: (map(.value.files | length) | add)})
         | from_entries' "$MOBSFSCAN_JSON")"
-    echo "  ⚠️  $MOBSFSCAN_ISSUES finding(s)$(is_true "${FAIL_ON_FINDINGS:-}" && echo " (FAIL_ON_FINDINGS=1: blocking)" || echo " (informational)")"
+    if is_true "${FAIL_ON_FINDINGS:-}"; then
+        echo "  ⚠️  $MOBSFSCAN_ISSUES finding(s) (FAIL_ON_FINDINGS=1: blocking)"
+    else
+        echo "  ⚠️  $MOBSFSCAN_ISSUES finding(s) (informational)"
+    fi
     echo "  ┌─ Findings ─────────────────────────────────────────────────────────"
     jq -r '[.results | to_entries[] | select(.value.files != null) |
             .key as $rule | .value.metadata as $m | .value.files[]? |
@@ -921,9 +1071,6 @@ case "$OVERALL_SEVERITY" in
     *) OVERALL_SEVERITY="high" ;;
 esac
 
-SCAN_STATUS="pass"
-[ "$TOTAL_FAILURES" -gt 0 ] && SCAN_STATUS="fail"
-[ "$SCAN_ERRORS" -gt 0 ] && SCAN_STATUS="error"
 TOTAL_DURATION=$((GL_DURATION + MS_DURATION))
 
 EXIT_CODE=0
@@ -936,12 +1083,34 @@ elif [ "$FAIL_ON_MS" = true ] && [ "$MOBSFSCAN_ISSUES" -gt 0 ]; then
     EXIT_CODE=1; EXIT_REASON="mobsfscan findings with FAIL_ON_FINDINGS=1"
 fi
 
+# scan-summary.json "status" always agrees with the exit code:
+#   error  a scanner/range/export error (exit 1)
+#   fail   blocking findings (exit 1)
+#   warn   findings that do not block this run (exit 0): mobsfscan findings
+#          without FAIL_ON_FINDINGS=1, or secrets with SECRET_SCAN_BLOCKING=false
+#   pass   no findings (exit 0)
+if [ "$SCAN_ERRORS" -gt 0 ]; then
+    SCAN_STATUS="error"
+elif [ "$EXIT_CODE" -ne 0 ]; then
+    SCAN_STATUS="fail"
+elif [ "$TOTAL_ISSUES" -gt 0 ]; then
+    SCAN_STATUS="warn"
+else
+    SCAN_STATUS="pass"
+fi
+if [ "$EXIT_CODE" -eq 0 ]; then
+    RESULT_LABEL="✅ PASS"
+else
+    RESULT_LABEL="❌ FAIL"
+fi
+
 echo "=========================================="
-echo " Result: $( [ "$EXIT_CODE" -eq 0 ] && echo '✅ PASS' || echo '❌ FAIL' ) (status: $SCAN_STATUS)"
+echo " Result: $RESULT_LABEL (status: $SCAN_STATUS)"
 echo " Issues: $TOTAL_ISSUES ($GITLEAKS_ISSUES gitleaks, $SIGNING_ISSUES signing material, $MOBSFSCAN_ISSUES mobsfscan)"
 [ -n "$EXIT_REASON" ] && echo " Reason: $EXIT_REASON"
-[ "$BLOCKING" = false ] && [ $((GITLEAKS_ISSUES + SIGNING_ISSUES)) -gt 0 ] && \
+if [ "$BLOCKING" = false ] && [ $((GITLEAKS_ISSUES + SIGNING_ISSUES)) -gt 0 ]; then
     echo " [WARN] SECRET_SCAN_BLOCKING=false: secret findings do not fail this build"
+fi
 echo " Duration: ${TOTAL_DURATION}s"
 echo "=========================================="
 
