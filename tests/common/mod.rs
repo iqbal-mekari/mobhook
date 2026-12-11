@@ -43,7 +43,7 @@ impl Sandbox {
         // Stand-ins for the scanners the presets need, so `doctor` can pass.
         let stubs = dir.path().join("stubs");
         std::fs::create_dir_all(&stubs).unwrap();
-        for tool in ["gitleaks", "mobsfscan", "semgrep", "jq", "flutter"] {
+        for tool in ["gitleaks", "mobsfscan", "semgrep", "jq", "perl", "flutter"] {
             let p = stubs.join(tool);
             std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
             use std::os::unix::fs::PermissionsExt;

@@ -19,6 +19,11 @@ pub const PRESET_TOOLS: &[(&str, &str, &str)] = &[
         "brew install jq (the hook and the CI scan read reports with it)",
     ),
     (
+        "perl",
+        "security",
+        "install perl (preinstalled on macOS; e.g. apt install perl): the hook's keystore and path checks use it",
+    ),
+    (
         "flutter",
         "flutter-test",
         "https://flutter.dev/docs/get-started/install",
@@ -142,7 +147,7 @@ mod tests {
             }
         }
         let names: Vec<&str> = PRESET_TOOLS.iter().map(|t| t.0).collect();
-        for required in ["gitleaks", "mobsfscan", "semgrep", "jq"] {
+        for required in ["gitleaks", "mobsfscan", "semgrep", "jq", "perl"] {
             assert!(names.contains(&required), "{required}");
         }
     }
