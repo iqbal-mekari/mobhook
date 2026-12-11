@@ -9,3 +9,4 @@
 /rust-toolchain.toml @iqbal-mekari
 /.cargo/         @iqbal-mekari
 /SECURITY.md     @iqbal-mekari
+/.gitattributes  @iqbal-mekari

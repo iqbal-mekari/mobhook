@@ -165,7 +165,7 @@ Example Bitbucket Pipelines step:
       - .hook-reports/*.json
 ```
 
-In CI the scan runs from the repo's own `.mobhook/security/`, so a pull request can change its config. Protect `.mobhook/` with code-owner review, or point `CONFIG_DIR` at a config the pull request cannot change.
+In CI the scan runs from the repo's own `.mobhook/security/`, so a pull request can change its config. Protect `.mobhook/`, `mobhook.yaml`, `.gitleaksignore` and `.gitattributes` with code-owner review, or point `CONFIG_DIR` at a config the pull request cannot change.
 
 ## Custom Hooks
 
