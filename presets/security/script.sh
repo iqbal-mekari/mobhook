@@ -7,10 +7,13 @@
 #      added in one commit and deleted in a later one is still caught, and
 #      untracked / gitignored files (a local .env) never block a push
 #   2. signing material added in the pushed range(s): by name (.jks .keystore
-#      .bks .jceks .p12 .pfx .p8 .mobileprovision, also with a .b64/.base64/
-#      .txt suffix) and by content (Java KeyStore / JCEKS magic bytes)
+#      .bks .jceks .p12 .pfx .p8 .mobileprovision, also with a .b64 .base64
+#      .txt .zip .gz .bak .old .orig suffix) and by content (Java KeyStore,
+#      JCEKS and PKCS#12 headers, raw or base64)
 #   3. mobsfscan (mobile security patterns) over the tree of each pushed tip
-#      commit, exported as stored in git (no .gitattributes processing)
+#      commit, exported as stored in git (no .gitattributes processing).
+#      As in CI, its findings are reported but block the push only with
+#      FAIL_ON_FINDINGS=1; a mobsfscan error always blocks.
 #
 # A pushed tag that points directly at a tree or blob is scanned as content.
 # Octopus merges (3+ parents) are also scanned against their first parent.
@@ -28,14 +31,14 @@
 #
 # Privacy: everything runs locally; nothing leaves the machine.
 #
-# Fail closed: a missing scanner, a scanner crash or an unusable report fails
-# the step. Nothing is ever installed from here; the exact install command is
+# Fail closed: a missing scanner (gitleaks, mobsfscan, semgrep; also jq and
+# perl), a scanner crash or an unusable report fails the step. Nothing is ever installed from here; the exact install command is
 # printed instead. MOBHOOK_ALLOW_MISSING_SCANNERS=1 explicitly downgrades a
 # missing gitleaks/mobsfscan/semgrep to "skipped" (not recommended).
 #
 # Secrets handling: gitleaks runs with --redact, and Secret/Match/Line plus
-# author name/email and the commit message are dropped from the saved report; mobsfscan's matched
-# source text is dropped too. Reports are mode 600 in .hook-reports/.
+# author name/email and the commit message are dropped from the saved report;
+# mobsfscan's matched source text is dropped too. Reports are mode 600 in .hook-reports/.
 #
 # Config: gitleaks.toml and .mobsf next to this script (project-owned, kept by
 # `mobhook update`), plus the repo-root .gitleaksignore (repo-relative
@@ -147,17 +150,16 @@ is_sha() {
 # TOOL CHECK (never installs; missing = failure unless explicitly allowed)
 # =============================================================================
 
+FAIL_ON_MS=false
+case "${FAIL_ON_FINDINGS:-0}" in
+    1|true|TRUE|yes|YES|on|ON) FAIL_ON_MS=true ;;
+esac
+
 echo -e "${BLUE}🔍 Checking required tools...${NC}"
 ALLOW_MISSING=false
 case "${MOBHOOK_ALLOW_MISSING_SCANNERS:-0}" in
     1|true|TRUE|yes|YES) ALLOW_MISSING=true ;;
 esac
-
-if ! command -v jq >/dev/null 2>&1; then
-    echo -e "${RED}  ❌ jq not found — required to read the scan reports${NC}"
-    echo -e "${CYAN}     Install: brew install jq${NC}"
-    exit 1
-fi
 
 # GUI git clients (Xcode, Android Studio, Fork, ...) run hooks with a minimal
 # PATH such as /usr/bin:/bin. Look for the scanners in the standard install
@@ -179,6 +181,21 @@ for _dir in ${_tool_dirs[@]+"${_tool_dirs[@]}"}; do
 done
 unset _dir _tool_dirs
 export PATH
+
+# semgrep must not phone home (update check, metrics); Python must never put
+# the current directory or a script's directory first on sys.path.
+export SEMGREP_ENABLE_VERSION_CHECK=0 SEMGREP_SEND_METRICS=off PYTHONSAFEPATH=1
+
+if ! command -v jq >/dev/null 2>&1; then
+    echo -e "${RED}  ❌ jq not found — required to read the scan reports${NC}"
+    echo -e "${CYAN}     Install: brew install jq${NC}"
+    exit 1
+fi
+if ! command -v perl >/dev/null 2>&1; then
+    echo -e "${RED}  ❌ perl not found — required for the keystore content and path-collision checks${NC}"
+    exit 1
+fi
+
 
 GITLEAKS_AVAILABLE=true
 MOBSFSCAN_AVAILABLE=true
@@ -339,11 +356,42 @@ else
     echo -e "${YELLOW}⚠️  git < 2.36: changes made inside merge commits are not scanned${NC}"
 fi
 
+# Paths that collide on a case-insensitive or Unicode-normalising file system
+# (macOS: lib/Config.dart vs lib/config.dart) would overwrite each other in an
+# export. Prints every member of each collision group, "<sha>\t<path>\0".
+# shellcheck disable=SC2016  # perl program
+PERL_COLLISIONS='
+use strict; use warnings; use Encode qw(decode); use Unicode::Normalize qw(NFC);
+local $/ = "\0"; my (%group, @order);
+while (my $e = <STDIN>) {
+    chomp $e;
+    my ($meta, $path) = split /\t/, $e, 2;
+    my ($mode, $type, $sha) = split / /, $meta;
+    next unless defined $path && $type eq "blob" && $mode ne "120000";
+    my $key = lc NFC(decode("UTF-8", $path));
+    push @order, $key unless $group{$key};
+    push @{ $group{$key} }, "$sha\t$path";
+}
+for my $k (@order) { next if @{ $group{$k} } < 2; print "$_\0" for @{ $group{$k} }; }
+'
+
+# parent_dir <path>: directory part of a repo path ("." for top level); no
+# dirname(1), which takes a leading "-" for an option
+parent_dir() {
+    case "$1" in
+        */*) printf '%s' "${1%/*}" ;;
+        *) printf '.' ;;
+    esac
+}
+
 # export_tree <tree-ish> <dest>: the tree's files as stored in git (raw blobs).
 # .gitattributes (working-tree-encoding, filters, eol, export-ignore) is never
-# applied, so content cannot be re-encoded past the scanners.
+# applied, so content cannot be re-encoded past the scanners. Also sets
+# EXPORT_EXTRA_DIRS: one directory per member of a path collision.
+EXPORT_EXTRA_DIRS=()
 export_tree() {
-    local treeish="$1" dest="$2" empty idx entry meta path mode type sha
+    local treeish="$1" dest="$2" empty idx entry meta path mode type sha i=0 extra
+    EXPORT_EXTRA_DIRS=()
     mkdir -p "$dest"
     empty="$(git hash-object -t tree /dev/null)"
     idx="$(mktemp "$WORK_DIR/index.XXXXXX")"
@@ -358,12 +406,25 @@ export_tree() {
             meta="${entry%%$'\t'*}"
             path="${entry#*$'\t'}"
             read -r mode type sha <<< "$meta"
-            [ "$type" = blob ] && [ "$mode" != 120000 ] || continue
+            if [ "$type" != blob ] || [ "$mode" = 120000 ]; then
+                continue
+            fi
             case "/$path/" in */../*|*/./*|//*) return 1 ;; esac
-            mkdir -p "$dest/$(dirname "$path")"
+            mkdir -p "$dest/$(parent_dir "$path")"
             git cat-file blob "$sha" > "$dest/$path" || return 1
         done < "$idx"
     fi
+    git ls-tree -r -z --full-tree "$treeish" | perl -e "$PERL_COLLISIONS" > "$idx" || return 1
+    while IFS= read -r -d '' entry; do
+        i=$((i + 1))
+        sha="${entry%%$'\t'*}"
+        path="${entry#*$'\t'}"
+        case "/$path/" in */../*|*/./*|//*) return 1 ;; esac
+        extra="${dest}-collision-$i"
+        mkdir -p "$extra/$(parent_dir "$path")"
+        git cat-file blob "$sha" > "$extra/$path" || return 1
+        EXPORT_EXTRA_DIRS+=("$extra")
+    done < "$idx"
 }
 
 # =============================================================================
@@ -438,12 +499,17 @@ if $GITLEAKS_AVAILABLE; then
         o=$((o + 1))
         read -r otype osha <<< "$obj"
         odir="$WORK_DIR/object-$o"
+        EXPORT_EXTRA_DIRS=()
         if [ "$otype" = tree ]; then
             export_tree "$osha" "$odir" || GITLEAKS_SCAN_ERROR=true
         else
-            mkdir -p "$odir" && git cat-file blob "$osha" > "$odir/pushed-blob-$osha" || GITLEAKS_SCAN_ERROR=true
+            mkdir -p "$odir"
+            git cat-file blob "$osha" > "$odir/pushed-blob-$osha" || GITLEAKS_SCAN_ERROR=true
         fi
         run_gitleaks "$odir" dir .
+        for extra in ${EXPORT_EXTRA_DIRS[@]+"${EXPORT_EXTRA_DIRS[@]}"}; do
+            run_gitleaks "$extra" dir .
+        done
     done
 
     # Keep only what locates a finding: Secret/Match/Line could still hold part
@@ -482,15 +548,17 @@ echo ""
 # gitleaks cannot judge binary keystores/certificates:
 #   - by name: files added in the pushed commits (--diff-filter=A per commit,
 #     so added-then-deleted counts; --cc also lists files added by a merge
-#     commit itself), ignoring trailing whitespace and one encoding suffix
-#     (.b64 .base64 .txt)
-#   - by content: blobs starting with the Java KeyStore (FEEDFEED) or JCEKS
-#     (CECECECE) magic, whatever their name
+#     commit itself), ignoring trailing whitespace and one wrapper suffix
+#     (.b64 .base64 .txt .zip .gz .bak .old .orig)
+#   - by content: every blob new in the pushed commits (up to 1 MiB, each blob
+#     read once, in one `git cat-file --batch` stream) is checked for Java
+#     KeyStore (FEEDFEED), JCEKS (CECECECE) and PKCS#12 DER (30 82 .. .. 02 01
+#     03) headers, raw or base64-encoded, whatever its name
 
 echo -e "${BLUE}[2/3] Checking for signing material (.jks .keystore .bks .jceks .p12 .pfx .p8 .mobileprovision, keystore content)...${NC}"
 SIGNING_STATUS="✅ Pass"
 : > "$WORK_DIR/signing.lst"
-: > "$WORK_DIR/magic-revs.txt"
+: > "$WORK_DIR/content-cands.txt"
 SIGNING_ERROR=false
 
 is_signing_file() {
@@ -498,7 +566,7 @@ is_signing_file() {
     n="${n%"${n##*[![:space:]]}"}"
     shopt -s nocasematch
     case "$n" in
-        *.b64|*.base64|*.txt) n="${n%.*}"; n="${n%"${n##*[![:space:]]}"}" ;;
+        *.b64|*.base64|*.txt|*.zip|*.gz|*.bak|*.old|*.orig) n="${n%.*}"; n="${n%"${n##*[![:space:]]}"}" ;;
     esac
     case "$n" in
         *.jks|*.keystore|*.bks|*.jceks|*.p12|*.pfx|*.p8|*.mobileprovision) rc=0 ;;
@@ -517,15 +585,73 @@ collect_signing_names() {  # NUL-separated paths on stdin
     done
 }
 
-# blob_magic <object>: first four bytes as hex
-blob_magic() {
-    git cat-file blob "$1" 2>/dev/null | head -c 4 | od -An -tx1 | tr -d ' \n' || true
+# Reads a `git cat-file --batch` stream; prints "<sha>\t<kind>" for each blob
+# whose first bytes are a keystore header, then "#checked\t<count>". Only the
+# first 64 bytes of each blob are kept in memory.
+# shellcheck disable=SC2016  # perl program
+PERL_KEYSTORES='
+use strict; use warnings; use MIME::Base64 qw(decode_base64);
+binmode STDIN; binmode STDOUT;
+sub p12 { my $b = shift; length($b) >= 7 && substr($b, 0, 2) eq "\x30\x82" && substr($b, 4, 3) eq "\x02\x01\x03" }
+sub kind {
+    my $b = shift;
+    return "Java KeyStore" if substr($b, 0, 4) eq "\xFE\xED\xFE\xED";
+    return "JCEKS keystore" if substr($b, 0, 4) eq "\xCE\xCE\xCE\xCE";
+    return "PKCS#12 keystore" if p12($b);
+    (my $t = $b) =~ s/^\s+//;
+    return "base64 Java KeyStore" if $t =~ m{^/u3\+7};
+    return "base64 JCEKS keystore" if $t =~ m{^zs7O};
+    return "base64 PKCS#12 keystore" if $t =~ m{^(MII[A-Za-z0-9+/]{9})} && p12(decode_base64($1));
+    return "";
+}
+my $n = 0;
+while (defined(my $h = <STDIN>)) {
+    chomp $h;
+    my ($sha, $type, $size) = split / /, $h;
+    next unless defined $size;
+    my $head = "";
+    my $want = $size < 64 ? $size : 64;
+    die "short read\n" unless read(STDIN, $head, $want) == $want;
+    my $left = $size - $want;
+    while ($left > 0) {
+        my $r = read(STDIN, my $junk, $left > 65536 ? 65536 : $left);
+        die "short read\n" unless $r;
+        $left -= $r;
+    }
+    read(STDIN, my $nl, 1);
+    $n++;
+    my $k = kind($head);
+    print "$sha\t$k\n" if $k;
+}
+print "#checked\t$n\n";
+'
+
+# check_keystore_content <file of "<sha> <path>" lines>: appends findings to
+# signing.lst; KEYSTORE_BLOBS_CHECKED = number of distinct blobs read
+KEYSTORE_BLOBS_CHECKED=0
+check_keystore_content() {
+    local cands="$1" sha kind path
+    cut -d' ' -f1 "$cands" \
+        | git cat-file --batch-check='%(objectname) %(objecttype) %(objectsize)' \
+        | awk '$2 == "blob" && $3 >= 4 && $3 <= 1048576 { print $1 }' | sort -u > "$WORK_DIR/blobs.txt" \
+        || return 1
+    git cat-file --batch < "$WORK_DIR/blobs.txt" | perl -e "$PERL_KEYSTORES" > "$WORK_DIR/keystores.txt" \
+        || return 1
+    while IFS=$'\t' read -r sha kind; do
+        if [ "$sha" = "#checked" ]; then
+            KEYSTORE_BLOBS_CHECKED="$kind"
+            continue
+        fi
+        path="$(awk -v s="$sha" '$1 == s { print substr($0, length(s) + 2); exit }' "$cands")"
+        jq -n --arg n "${path:-$sha}" --arg k "$kind" '$n + " (" + $k + ")"' >> "$WORK_DIR/signing.lst"
+    done < "$WORK_DIR/keystores.txt"
 }
 
 for opts in ${LOG_OPTS[@]+"${LOG_OPTS[@]}"}; do
+    # every object new in the pushed commits (each blob once)
     # shellcheck disable=SC2086  # see LOG_OPTS
     if ! git log -z --format= --name-only --diff-filter=A --no-renames --cc $opts > "$WORK_DIR/added.z" \
-        || ! git rev-list $opts >> "$WORK_DIR/magic-revs.txt"; then
+        || ! git rev-list --objects $opts >> "$WORK_DIR/content-cands.txt"; then
         SIGNING_ERROR=true
         continue
     fi
@@ -535,23 +661,16 @@ for obj in ${OBJECTS[@]+"${OBJECTS[@]}"}; do
     read -r otype osha <<< "$obj"
     if [ "$otype" = tree ]; then
         git ls-tree -r -z --name-only "$osha" | collect_signing_names
-        echo "$osha" >> "$WORK_DIR/magic-revs.txt"
+        git ls-tree -r "$osha" | awk -F'\t' '{ split($1, m, " "); if (m[2] == "blob") print m[3] " " $2 }' \
+            >> "$WORK_DIR/content-cands.txt"
     else
-        case "$(blob_magic "$osha")" in
-            feedfeed|cececece) jq -n --arg n "pushed blob $osha" '$n + " (keystore content)"' >> "$WORK_DIR/signing.lst" ;;
-        esac
+        echo "$osha pushed blob $osha" >> "$WORK_DIR/content-cands.txt"
     fi
 done
-# One git grep over the pushed commits/trees finds candidate blobs (a line
-# starting with the magic); each candidate's first four bytes are then checked.
-if [ -s "$WORK_DIR/magic-revs.txt" ]; then
-    LC_ALL=C xargs git grep -l -z -e $'^\xfe\xed\xfe\xed' -e $'^\xce\xce\xce\xce' \
-        < "$WORK_DIR/magic-revs.txt" > "$WORK_DIR/magic.z" 2>/dev/null || true
-    while IFS= read -r -d '' hit; do
-        case "$(blob_magic "$hit")" in
-            feedfeed|cececece) jq -n --arg n "${hit#*:}" '$n + " (keystore content)"' >> "$WORK_DIR/signing.lst" ;;
-        esac
-    done < "$WORK_DIR/magic.z"
+if check_keystore_content "$WORK_DIR/content-cands.txt"; then
+    echo "   content-checked $KEYSTORE_BLOBS_CHECKED blob(s) for keystore headers"
+else
+    SIGNING_ERROR=true
 fi
 jq -s 'unique' "$WORK_DIR/signing.lst" > "$SIGNING_JSON"
 SIGNING_ISSUES=$(jq 'length' "$SIGNING_JSON")
@@ -587,8 +706,11 @@ MOBSFSCAN_SCAN_ERROR=false
 echo '{"results": {}, "errors": []}' > "$MOBSFSCAN_JSON"
 
 if $MOBSFSCAN_AVAILABLE; then
-    MOBSFSCAN_ARGS=(. --json)
-    [ -n "$MOBSF_CONFIG" ] && MOBSFSCAN_ARGS+=(--config "$MOBSF_CONFIG")
+    MOBSFSCAN_OPTS=(--json)
+    if [ -n "$MOBSF_CONFIG" ]; then
+        MOBSFSCAN_OPTS+=(--config "$MOBSF_CONFIG")
+    fi
+    MS_PREFIXES=()
     : > "$WORK_DIR/ms-tips.txt"
     for tip in ${TIPS[@]+"${TIPS[@]}"}; do
         grep -qxF "$tip" "$WORK_DIR/ms-tips.txt" || echo "$tip" >> "$WORK_DIR/ms-tips.txt"
@@ -601,8 +723,17 @@ if $MOBSFSCAN_AVAILABLE; then
             MOBSFSCAN_SCAN_ERROR=true
             continue
         fi
+        # Run from the private work dir (never inside the scanned tree) on
+        # relative paths: the tree plus one dir per colliding path
+        MS_TARGETS=("ms-tree-$m")
+        MS_PREFIXES+=("$tree/" "ms-tree-$m/")
+        for extra in ${EXPORT_EXTRA_DIRS[@]+"${EXPORT_EXTRA_DIRS[@]}"}; do
+            MS_TARGETS+=("${extra#"$WORK_DIR"/}")
+            MS_PREFIXES+=("$extra/" "${extra#"$WORK_DIR"/}/")
+        done
         rc=0
-        ( cd "$tree" && mobsfscan "${MOBSFSCAN_ARGS[@]}" ) > "$WORK_DIR/ms-raw-$m.json" 2> "$WORK_DIR/ms-err-$m.txt" || rc=$?
+        ( cd "$WORK_DIR" && mobsfscan "${MS_TARGETS[@]}" "${MOBSFSCAN_OPTS[@]}" ) \
+            > "$WORK_DIR/ms-raw-$m.json" 2> "$WORK_DIR/ms-err-$m.txt" || rc=$?
         [ "$rc" -ne 0 ] && MOBSFSCAN_EXIT_CODE=$rc
         # Bounded, sanitized stderr tail
         if [ -s "$WORK_DIR/ms-err-$m.txt" ]; then
@@ -625,14 +756,20 @@ if $MOBSFSCAN_AVAILABLE; then
     done < "$WORK_DIR/ms-tips.txt"
 
     if [ "$m" -gt 0 ]; then
-        # Merge the per-tip reports; matched source text is never kept
-        jq -s '{results: (reduce (.[] | .results | to_entries[]) as $e ({};
+        # Merge the per-tip reports; matched source text is never kept, and
+        # file paths are made repo-relative (export dir prefixes stripped)
+        jq -n --args '
+            def rel: (tostring | ltrimstr("./")) as $s
+                | ([$ARGS.positional[] | select(. as $x | $s | startswith($x))] | first) as $m
+                | if $m then $s | ltrimstr($m) else $s end;
+            [inputs] |
+            {results: (reduce (.[] | .results | to_entries[]) as $e ({};
                     .[$e.key] = (if .[$e.key] == null then $e.value
                                  else .[$e.key] + {files: ((.[$e.key].files // []) + ($e.value.files // []))} end))),
                 errors: [.[] | (.errors // [])[]]}
                | walk(if type == "object" then del(.match_string)
-                        | (if has("file_path") then .file_path |= (tostring | ltrimstr("./")) else . end)
-                      else . end)' "$WORK_DIR"/ms-raw-*.json > "$MOBSFSCAN_JSON"
+                        | (if has("file_path") then .file_path |= rel else . end)
+                      else . end)' "${MS_PREFIXES[@]}" < <(cat "$WORK_DIR"/ms-raw-*.json) > "$MOBSFSCAN_JSON"
     fi
     MOBSFSCAN_ISSUES=$(jq '[.results[] | (.files // []) | length] | add // 0' "$MOBSFSCAN_JSON")
 
@@ -640,14 +777,18 @@ if $MOBSFSCAN_AVAILABLE; then
         echo -e "${RED}❌ mobsfscan: scan failed (exit code $MOBSFSCAN_EXIT_CODE) or reported scanner errors — treated as failure${NC}"
         MOBSFSCAN_STATUS="❌ Fail"
         TOTAL_FAILURES=$((TOTAL_FAILURES + 1))
-    elif [ "$MOBSFSCAN_EXIT_CODE" -ne 0 ]; then
-        echo -e "${RED}❌ mobsfscan: $MOBSFSCAN_ISSUES issue(s) detected!${NC}"
-        jq -r '.results | to_entries[] | select(.value.files != null) | "   - \(.key | @json): \(.value.metadata.severity // "UNKNOWN")"' "$MOBSFSCAN_JSON" | head -20
-        MOBSFSCAN_STATUS="❌ Fail"
-        TOTAL_FAILURES=$((TOTAL_FAILURES + 1))
     elif [ "$MOBSFSCAN_ISSUES" -gt 0 ]; then
-        echo -e "${YELLOW}⚠️  mobsfscan: $MOBSFSCAN_ISSUES warning(s)${NC}"
-        MOBSFSCAN_STATUS="⚠️ Warnings"
+        # Same policy as CI: findings are reported, and block only with
+        # FAIL_ON_FINDINGS=1 (scanner errors above always block)
+        if [ "$FAIL_ON_MS" = true ]; then
+            echo -e "${RED}❌ mobsfscan: $MOBSFSCAN_ISSUES finding(s) (FAIL_ON_FINDINGS=1: blocking)${NC}"
+            MOBSFSCAN_STATUS="❌ Fail"
+            TOTAL_FAILURES=$((TOTAL_FAILURES + 1))
+        else
+            echo -e "${YELLOW}⚠️  mobsfscan: $MOBSFSCAN_ISSUES warning(s) (informational; FAIL_ON_FINDINGS=1 makes them block)${NC}"
+            MOBSFSCAN_STATUS="⚠️ Warnings"
+        fi
+        jq -r '.results | to_entries[] | select(.value.files != null) | "   - \(.key | @json): \(.value.metadata.severity // "UNKNOWN") (\(.value.files | length) file(s))"' "$MOBSFSCAN_JSON" | head -20
     else
         echo -e "${GREEN}✅ mobsfscan: No issues found${NC}"
     fi
