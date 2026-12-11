@@ -21,7 +21,7 @@ brew tap iqbal-mekari/mobhook
 brew install mobhook
 ```
 
-`mobhook` must be on the `PATH` of every program that runs git (terminal, IDE, GUI git clients): the hooks call it, and fail closed with an install hint when it is missing.
+The hooks call `mobhook` by its absolute install path (for Homebrew, the stable `bin/mobhook` link), so GUI git clients with a minimal `PATH` work too. If the binary is gone, hooks fail closed with an install hint; `mobhook update` rewrites the path.
 
 ### From source
 
@@ -129,7 +129,7 @@ Limits: trust covers `.mobhook/` and `mobhook.yaml` only, not other repo files a
 | `security` | gitleaks (secrets) + mobsfscan (mobile security patterns) + signing-material check |
 | `flutter-test` | Runs `flutter test` |
 
-Preset scripts (`*.sh`) are restored from the bundled version on every `update`, `init` and `fetch`; do not edit them. Preset config files (`gitleaks.toml`, `.mobsf`) belong to your project: they are written only when missing, so you can tune them.
+Preset scripts (`*.sh`) are restored from the bundled version on every `update`, `init` and `fetch`; do not edit them. Preset config files (`gitleaks.toml`, `.mobsf`) belong to your project, so you can tune them. A config that is an unmodified older bundled version is replaced with the current one. A customised config is kept, and `mobhook doctor` reports it until you review it against the current default (`mobhook diff-preset security`) and mark it with a first line `# mobhook: reviewed-against <version>`.
 
 ## Security preset
 
