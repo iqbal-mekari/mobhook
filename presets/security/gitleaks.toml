@@ -47,7 +47,8 @@ keywords = ["apa91"]
 id = "mobhook-android-signing-password-gradle"
 description = "Android keystore/key password hardcoded in a Gradle build script"
 path = '''(?i)\.gradle(?:\.kts)?$'''
-regex = '''(?i)\b(?:store|key)Password\s*(?:=\s*|\(\s*)?["']([^"'$\s]{4,})["']'''
+# Also a literal fallback: storePassword = System.getenv("X") ?: "literal"
+regex = '''(?i)\b(?:store|key)Password\s*(?:=\s*|\(\s*)?(?:[^\n]*?\?:\s*)?["']([^"'$\s]{4,})["']'''
 secretGroup = 1
 keywords = ["storepassword", "keypassword"]
 [[rules.allowlists]]
@@ -81,34 +82,24 @@ entropy = 3.5
 keywords = ["eaab"]
 
 # ═══════════════════════════════════════════════════════════════════════════
-# ALLOWLIST - generated / vendored paths only (repo-relative, anchored)
+# ALLOWLIST - lockfiles, app bundles, templates, vendored Pods only
 # ═══════════════════════════════════════════════════════════════════════════
-# Kept deliberately small. NOT allowlisted on purpose:
+# The scripts only ever scan COMMITTED content (pushed commits, BASE..HEAD,
+# the tracked tree of HEAD), so build outputs, reports and tool metadata are
+# not allowlisted: they are normally untracked, and if someone commits them
+# they must be scanned. Kept deliberately small. NOT allowlisted on purpose:
 #   - tests, samples, examples, *.md, *.svg: secrets there are still secrets;
 #     mark a reviewed false positive in .gitleaksignore instead.
 #   - credential files (.env, key.properties, google-services.json, ...).
+#   - build/, .dart_tool/, .gradle/, .hook-reports/, .entire/, .mobhook-ci/.
 #   - signing material (.jks, .keystore, .p12, .pfx, .p8, .mobileprovision):
 #     the scripts block such files separately (signing-material check).
 # The built-in global allowlist (images, fonts, node_modules, package-lock.json,
 # yarn.lock, ...) still applies.
 
 [[allowlists]]
-description = "Build outputs, vendored code, lockfiles and scan reports"
+description = "Lockfiles, app bundles, env templates and vendored CocoaPods"
 paths = [
-    # Build outputs at their standard Flutter / Android / iOS locations
-    '''^build/''',
-    '''^\.dart_tool/''',
-    '''^\.gradle/''',
-    '''^android/build/''',
-    '''^android/app/build/''',
-    '''^android/\.gradle/''',
-    '''^ios/build/''',
-    '''^ios/Pods/''',
-    '''^ios/\.symlinks/''',
-    '''^macos/Pods/''',
-    '''^Pods/''',
-    '''^\.git/''',
-
     # Exact lockfile names (hashes trip the generic rules)
     '''(?:^|/)pubspec\.lock$''',
     '''(?:^|/)Podfile\.lock$''',
@@ -123,8 +114,6 @@ paths = [
     # Placeholder templates (real .env files are NOT allowlisted)
     '''(?:^|/)\.env\.(?:example|sample)$''',
 
-    # Tool metadata and mobhook's own (redacted) reports
-    '''^\.entire/''',
-    '''^\.mobhook-ci/''',
-    '''^\.hook-reports/''',
+    # Third-party CocoaPods sources committed by some iOS projects
+    '''^(?:ios/|macos/)?Pods/''',
 ]
