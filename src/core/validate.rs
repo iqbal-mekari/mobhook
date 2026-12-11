@@ -54,6 +54,50 @@ pub fn ensure_path_component(what: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// True for a full 40- (SHA-1) or 64-char (SHA-256) hex commit id.
+pub fn is_full_commit_sha(ref_: &str) -> bool {
+    matches!(ref_.len(), 40 | 64) && ref_.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// True for a 64-char hex SHA-256 digest.
+pub fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// `remote.ref` is used as a fetch refspec and as a revparse spec, so only a
+/// full commit SHA or a plain ref name (a strict subset of
+/// git-check-ref-format(1)) is accepted: no refspec (`:`), glob (`*`),
+/// revision syntax (`^`, `~`, `@{`, `..`), option-like (`-x`), whitespace or
+/// control characters.
+pub fn validate_remote_ref(ref_: &str) -> Result<()> {
+    if is_full_commit_sha(ref_) {
+        return Ok(());
+    }
+    static SAFE: OnceLock<Regex> = OnceLock::new();
+    let charset_ok = SAFE
+        .get_or_init(|| Regex::new(r"^[A-Za-z0-9._/@+-]+$").unwrap())
+        .is_match(ref_);
+    let bad = !charset_ok
+        || ref_.len() > 255
+        || ref_ == "@"
+        || ref_.starts_with('-')
+        || ref_.starts_with('/')
+        || ref_.ends_with('/')
+        || ref_.ends_with('.')
+        || ref_.contains("..")
+        || ref_.contains("@{")
+        || ref_.contains("//")
+        || ref_
+            .split('/')
+            .any(|c| c.is_empty() || c.starts_with('.') || c.ends_with(".lock"));
+    if bad {
+        anyhow::bail!(
+            "Invalid remote.ref {ref_:?}: use a full commit SHA (recommended) or a plain branch/tag name such as main or v1.2.3"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
