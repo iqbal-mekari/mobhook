@@ -150,6 +150,29 @@ pub fn config_state(preset: &str, rel: &str, bundled: &[u8], current: &[u8]) -> 
     }
 }
 
+/// True when `sha256` is the current or an earlier bundled version of the
+/// preset config at `rel_path` (relative to the project root, e.g.
+/// `.mobhook/security/gitleaks.toml`).
+pub fn is_bundled_config(rel_path: &str, sha256: &str) -> bool {
+    let Some(rest) = rel_path.strip_prefix(".mobhook/") else {
+        return false;
+    };
+    let Some((preset_name, file)) = rest.split_once('/') else {
+        return false;
+    };
+    if KNOWN_BUNDLED_CONFIG_SHA256
+        .iter()
+        .any(|(k, h)| *k == rest && h.eq_ignore_ascii_case(sha256))
+    {
+        return true;
+    }
+    crate::presets::find_builtin_preset(preset_name).is_some_and(|p| {
+        p.files()
+            .iter()
+            .any(|f| f.relative_path == file && hex(f.content) == sha256)
+    })
+}
+
 fn hex(d: &[u8]) -> String {
     use sha2::Digest;
     sha2::Sha256::digest(d)

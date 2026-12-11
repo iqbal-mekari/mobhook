@@ -66,6 +66,8 @@ pub fn run(name: &str) -> Result<()> {
             &project_root,
             RecordInputs {
                 written: &[format!(".mobhook/{name}/script.sh")],
+                written_configs: &[],
+                removed: &[],
                 reads_config: false,
                 config_authored: false,
                 base,

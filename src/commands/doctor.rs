@@ -10,6 +10,7 @@ use crate::core::hook_manager::{is_mobhook_hooks_path, HookManager};
 use crate::core::logger::Logger;
 use crate::core::preset::{config_state, reviewed_marker, ConfigState};
 use crate::core::remote_sync::RemoteSync;
+use crate::core::review;
 use crate::core::tools::{self, ToolLocation};
 use crate::core::trust::{self, dispatcher_bin, dispatcher_script, is_dispatcher, GitDirs};
 use crate::presets;
@@ -128,7 +129,7 @@ pub fn run() -> Result<()> {
             }
 
             if let Some(config) = &config {
-                check_dispatchers(&logger, config, &hooks, &mut issue);
+                check_dispatchers(&logger, config, &hooks, &dirs.repo_roots(), &mut issue);
             }
 
             let store = dirs.store();
@@ -180,7 +181,11 @@ pub fn run() -> Result<()> {
             }
         };
         match tools::locate_tool(name) {
-            ToolLocation::OnPath(p) => logger.success(&format!("{name}: {}", p.display())),
+            ToolLocation::OnPath(p) => logger.success(&format!("{name}: {} (on PATH)", p.display())),
+            ToolLocation::ExtraDir(p) => logger.success(&format!(
+                "{name}: {} (not on PATH; the security hook adds this directory)",
+                p.display()
+            )),
             ToolLocation::LegacyBinOnly(p) => report(
                 &logger,
                 format!(
@@ -211,6 +216,7 @@ fn check_dispatchers(
     logger: &Logger,
     config: &MobhookConfig,
     hooks: &Path,
+    repo_roots: &[PathBuf],
     issue: &mut impl FnMut(&Logger, &str),
 ) {
     for (hook_type, hook) in &config.hooks {
@@ -242,13 +248,25 @@ fn check_dispatchers(
                     ".git/hooks/{hook_type}: dispatcher was modified -- run \"mobhook update\""
                 ),
             );
+        } else if bin_path
+            .as_deref()
+            .is_some_and(|p| trust::is_inside(p, repo_roots))
+        {
+            issue(
+                logger,
+                &format!(
+                    ".git/hooks/{hook_type}: points at a mobhook binary inside this repository ({}), which a branch could replace -- install mobhook elsewhere and run \"mobhook update\"",
+                    review::sanitize(&bin)
+                ),
+            );
         } else if !bin_path.as_deref().is_some_and(|p| {
             fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         }) {
             issue(
                 logger,
                 &format!(
-                    ".git/hooks/{hook_type}: points at a missing mobhook binary ({bin}) -- run \"mobhook update\""
+                    ".git/hooks/{hook_type}: points at a missing mobhook binary ({}) -- run \"mobhook update\"",
+                    review::sanitize(&bin)
                 ),
             );
         }

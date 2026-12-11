@@ -80,18 +80,50 @@ fn truncate(mut lines: Vec<String>, max: usize) -> Vec<String> {
     lines
 }
 
-/// Escape control characters (ANSI escapes, carriage returns) so reviewed
-/// content cannot rewrite what the terminal shows.
+/// Escape control characters (ANSI escapes, carriage returns) and invisible
+/// Unicode format characters (bidi overrides/isolates, zero-width chars) so
+/// reviewed content cannot rewrite or reorder what the terminal shows.
 pub fn sanitize(line: &str) -> String {
     let mut s = String::with_capacity(line.len());
     for c in line.chars() {
-        if c == '\t' || !c.is_control() {
-            s.push(c);
-        } else {
+        if c != '\t' && c.is_control() {
             s.push_str(&c.escape_default().to_string());
+        } else if is_format_char(c) {
+            s.push_str(&format!("<U+{:04X}>", c as u32));
+        } else {
+            s.push(c);
         }
     }
     s
+}
+
+/// Unicode general category Cf (format), which includes the bidi controls
+/// used in "Trojan Source" attacks, plus line/paragraph separators.
+pub fn is_format_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x2028..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
 }
 
 /// git attributes that apply to `paths` (e.g. `diff: unset` from a
@@ -149,6 +181,15 @@ mod tests {
             "{lines:?}"
         );
         assert!(lines.iter().all(|l| !l.contains('\x1b')));
+    }
+
+    #[test]
+    fn l4_bidi_and_zero_width_chars_are_shown_escaped() {
+        let s = sanitize("a\u{2066}b\u{202E}c\u{200B}d\u{FEFF}e");
+        assert_eq!(s, "a<U+2066>b<U+202E>c<U+200B>d<U+FEFF>e");
+        let lines = content_diff(Some(b"x\n"), Some("if admin \u{2067}\n".as_bytes()), 20).unwrap();
+        assert!(lines.iter().any(|l| l.contains("<U+2067>")), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.contains('\u{2067}')));
     }
 
     #[test]

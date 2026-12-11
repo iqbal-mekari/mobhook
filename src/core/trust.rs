@@ -73,14 +73,15 @@ impl Diff {
     /// One line per path, e.g. `  changed: .mobhook/security/script.sh`.
     pub fn lines(&self) -> Vec<String> {
         let mut out = Vec::new();
+        use super::review::sanitize;
         for p in &self.added {
-            out.push(format!("  added:   {p}"));
+            out.push(format!("  added:   {}", sanitize(p)));
         }
         for p in &self.changed {
-            out.push(format!("  changed: {p}"));
+            out.push(format!("  changed: {}", sanitize(p)));
         }
         for p in &self.removed {
-            out.push(format!("  removed: {p}"));
+            out.push(format!("  removed: {}", sanitize(p)));
         }
         out
     }
@@ -606,13 +607,15 @@ pub fn bypass_hint(hook_type: &str) -> Option<&'static str> {
 
 /// Fixed dispatcher content. `hook_type` comes from the allowlist in
 /// validate::SUPPORTED_HOOK_TYPES. `bin` is an absolute path to mobhook chosen
-/// to survive upgrades; when it is missing the dispatcher tries well-known
-/// install locations and then ABSOLUTE PATH entries only (a relative entry
-/// such as `tools` could resolve to a file from the checked-out branch).
+/// to survive upgrades and lying outside every work tree of the repository.
+/// When it is unusable the dispatcher tries well-known install locations and
+/// then ABSOLUTE PATH entries only (a relative entry such as `tools` could
+/// resolve to a file from the checked-out branch), skipping any candidate
+/// inside this repository and any mobhook older than 0.5.0 (no `hook-run`).
 pub fn dispatcher_script(hook_type: &str, bin: Option<&Path>) -> String {
     let bin = bin.and_then(|p| p.to_str()).unwrap_or("");
     let missing_exit = skipped_exit_code(hook_type);
-    let skip_line = if missing_exit == 0 {
+    let skip_line = if missing_exit == 0 || is_advisory_hook(hook_type) {
         format!("skipping the {hook_type} hook (nothing was run)")
     } else {
         format!("refusing to run the {hook_type} hook unverified")
@@ -625,11 +628,39 @@ if [ "${{MOBHOOK:-}}" = "0" ]; then
   echo "mobhook: MOBHOOK=0, skipping {hook_type} hook" >&2
   exit 0
 fi
+REPO_TOP=$(pwd -P)
+COMMON_DIR=$(git rev-parse --git-common-dir 2>/dev/null) || COMMON_DIR=
+COMMON_TOP=
+if [ -n "$COMMON_DIR" ]; then
+  case "$COMMON_DIR" in
+    .git|*/.git) COMMON_TOP=$(cd "$COMMON_DIR/.." 2>/dev/null && pwd -P) ;;
+    *) COMMON_TOP=$(cd "$COMMON_DIR" 2>/dev/null && pwd -P) ;;
+  esac
+fi
+OLD_FOUND=
+# usable <path>: an executable file outside this repository's work trees.
+usable() {{
+  [ -f "$1" ] && [ -x "$1" ] || return 1
+  cdir=$(cd "$(dirname "$1")" 2>/dev/null && pwd -P) || return 1
+  case "$cdir/" in "$REPO_TOP"/*) return 1 ;; esac
+  if [ -n "$COMMON_TOP" ]; then
+    case "$cdir/" in "$COMMON_TOP"/*) return 1 ;; esac
+  fi
+  return 0
+}}
+# new_enough <path>: mobhook >= 0.5.0 (has hook-run).
+new_enough() {{
+  v=$("$1" --version 2>/dev/null | sed -n '1s/^mobhook //p')
+  case "$v" in
+    ""|0.[0-4]|0.[0-4].*|0.[0-4]-*) OLD_FOUND="$1 (${{v:-unknown version}})"; return 1 ;;
+  esac
+  return 0
+}}
 MOBHOOK_BIN={bin_q}
-if [ ! -x "$MOBHOOK_BIN" ]; then
+if ! usable "$MOBHOOK_BIN"; then
   MOBHOOK_BIN=
   for c in /opt/homebrew/bin/mobhook /usr/local/bin/mobhook "${{HOME:-/nonexistent}}/.cargo/bin/mobhook"; do
-    if [ -x "$c" ]; then MOBHOOK_BIN="$c"; break; fi
+    if usable "$c" && new_enough "$c"; then MOBHOOK_BIN="$c"; break; fi
   done
 fi
 if [ -z "$MOBHOOK_BIN" ]; then
@@ -637,15 +668,19 @@ if [ -z "$MOBHOOK_BIN" ]; then
   OLD_IFS="$IFS"; IFS=:
   for d in $PATH; do
     case "$d" in
-      /*) if [ -x "$d/mobhook" ]; then MOBHOOK_BIN="$d/mobhook"; break; fi ;;
+      /*) if usable "$d/mobhook" && new_enough "$d/mobhook"; then MOBHOOK_BIN="$d/mobhook"; break; fi ;;
     esac
   done
   IFS="$OLD_IFS"
   set +f
 fi
 if [ -z "$MOBHOOK_BIN" ]; then
-  echo "mobhook: mobhook binary not found, {skip_line}." >&2
-  echo "mobhook: install mobhook (see https://github.com/iqbal-mekari/mobhook) and run 'mobhook update', or set MOBHOOK=0 to skip hooks." >&2
+  if [ -n "$OLD_FOUND" ]; then
+    echo "mobhook: mobhook >= 0.5.0 required, found $OLD_FOUND; {skip_line}." >&2
+  else
+    echo "mobhook: mobhook binary not found, {skip_line}." >&2
+  fi
+  echo "mobhook: install mobhook >= 0.5.0 outside this repository (see https://github.com/iqbal-mekari/mobhook) and run 'mobhook update', or set MOBHOOK=0 to skip hooks." >&2
   exit {missing_exit}
 fi
 exec "$MOBHOOK_BIN" hook-run {hook_type} "$@"
@@ -654,12 +689,29 @@ exec "$MOBHOOK_BIN" hook-run {hook_type} "$@"
     )
 }
 
-/// The `MOBHOOK_BIN=` value embedded in a dispatcher.
+/// The `MOBHOOK_BIN=` value embedded in a dispatcher, read back the way the
+/// shell would (single-quoted segments joined by `\'`), so paths containing
+/// newlines or quotes round-trip.
 pub fn dispatcher_bin(content: &str) -> Option<String> {
-    let line = content.lines().find(|l| l.starts_with("MOBHOOK_BIN='"))?;
-    let v = line.strip_prefix("MOBHOOK_BIN=")?;
-    let inner = v.strip_prefix('\'')?.strip_suffix('\'')?;
-    Some(inner.replace("'\\''", "'"))
+    let start = content.find("\nMOBHOOK_BIN=")? + "\nMOBHOOK_BIN=".len();
+    let mut chars = content[start..].chars().peekable();
+    let mut out = String::new();
+    loop {
+        match chars.next()? {
+            '\'' => loop {
+                match chars.next()? {
+                    '\'' => break,
+                    c => out.push(c),
+                }
+            },
+            '\\' => out.push(chars.next()?),
+            '\n' => return Some(out),
+            _ => return None,
+        }
+        if chars.peek().is_none() {
+            return Some(out);
+        }
+    }
 }
 
 pub fn is_dispatcher(content: &[u8]) -> bool {
@@ -673,35 +725,92 @@ fn sh_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-/// Pick an absolute mobhook path for dispatchers that survives upgrades:
-/// the invoking path when absolute and outside a Homebrew Cellar, else the
-/// PATH entry that resolves to this binary, else the Homebrew prefix's
-/// `bin/mobhook` for a Cellar binary, else the executable itself.
-pub fn stable_binary_path() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let argv0 = std::env::args_os().next().map(PathBuf::from);
-    choose_binary_path(argv0.as_deref(), &exe, std::env::var_os("PATH").as_deref())
+impl GitDirs {
+    /// Directories a branch can write or that belong to this repository:
+    /// every worktree's top level plus the git dirs. A mobhook binary inside
+    /// any of them could be replaced by checked-out content.
+    pub fn repo_roots(&self) -> Vec<PathBuf> {
+        let mut roots = vec![self.git_dir.clone(), self.common_dir.clone()];
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.common_dir)
+            .args(["worktree", "list", "--porcelain", "-z"])
+            .output();
+        if let Ok(out) = out {
+            for field in out.stdout.split(|b| *b == 0) {
+                if let Some(path) = field.strip_prefix(b"worktree ") {
+                    use std::os::unix::ffi::OsStrExt;
+                    roots.push(PathBuf::from(std::ffi::OsStr::from_bytes(path)));
+                }
+            }
+        }
+        // The main worktree's top level, when the common dir is `<top>/.git`.
+        if self.common_dir.file_name().is_some_and(|n| n == ".git") {
+            if let Some(top) = self.common_dir.parent() {
+                roots.push(top.to_path_buf());
+            }
+        }
+        let mut canon: Vec<PathBuf> = roots
+            .into_iter()
+            .map(|r| r.canonicalize().unwrap_or(r))
+            .collect();
+        canon.sort();
+        canon.dedup();
+        canon
+    }
 }
 
+/// True when `path` (or what it resolves to) lies under any of `roots`.
+pub fn is_inside(path: &Path, roots: &[PathBuf]) -> bool {
+    let resolved = path.canonicalize().ok();
+    let parent_resolved = path
+        .parent()
+        .and_then(|p| p.canonicalize().ok())
+        .map(|p| p.join(path.file_name().unwrap_or_default()));
+    [Some(path.to_path_buf()), resolved, parent_resolved]
+        .into_iter()
+        .flatten()
+        .any(|p| roots.iter().any(|r| p.starts_with(r)))
+}
+
+/// Pick an absolute mobhook path for dispatchers that survives upgrades and
+/// is outside `excluded` (this repository): see `choose_binary_path`.
+pub fn stable_binary_path(excluded: &[PathBuf]) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let argv0 = std::env::args_os().next().map(PathBuf::from);
+    choose_binary_path(
+        argv0.as_deref(),
+        &exe,
+        std::env::var_os("PATH").as_deref(),
+        excluded,
+    )
+}
+
+/// Candidates in order: the invoking path when absolute and outside a
+/// Homebrew Cellar, the absolute PATH entry that resolves to this binary,
+/// the Homebrew prefix's `bin/mobhook` for a Cellar binary, the executable
+/// itself. Any candidate inside `excluded` is skipped; None when all are.
 pub fn choose_binary_path(
     argv0: Option<&Path>,
     exe: &Path,
     path_env: Option<&std::ffi::OsStr>,
+    excluded: &[PathBuf],
 ) -> Option<PathBuf> {
     let exe_canon = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
     let same = |p: &Path| p.canonicalize().map(|c| c == exe_canon).unwrap_or(false);
     let in_cellar = |p: &Path| p.to_string_lossy().contains("/Cellar/");
 
+    let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(a) = argv0 {
         if a.is_absolute() && !in_cellar(a) && same(a) {
-            return Some(a.to_path_buf());
+            candidates.push(a.to_path_buf());
         }
         if a.components().count() == 1 {
             if let Some(path_env) = path_env {
                 for dir in std::env::split_paths(path_env).filter(|d| d.is_absolute()) {
                     let c = dir.join(a);
                     if !in_cellar(&c) && same(&c) {
-                        return Some(c);
+                        candidates.push(c);
                     }
                 }
             }
@@ -711,13 +820,14 @@ pub fn choose_binary_path(
     if let Some(idx) = s.find("/Cellar/") {
         let c = PathBuf::from(&s[..idx]).join("bin").join("mobhook");
         if same(&c) {
-            return Some(c);
+            candidates.push(c);
         }
     }
     if exe.is_absolute() && !in_cellar(exe) {
-        return Some(exe.to_path_buf());
+        candidates.push(exe.to_path_buf());
     }
-    Some(exe_canon)
+    candidates.push(exe_canon.clone());
+    candidates.into_iter().find(|c| !is_inside(c, excluded))
 }
 
 /// Outcome of recording trust after a mobhook command wrote files.
@@ -725,7 +835,8 @@ pub fn choose_binary_path(
 pub struct Recorded {
     /// The current tree (and config) are trusted now.
     pub trusted: bool,
-    /// Paths not written by mobhook that differ from the last trusted tree.
+    /// Paths that differ from the last trusted tree and were not produced by
+    /// mobhook in a way that is safe to trust automatically.
     pub pending: Diff,
     /// mobhook.yaml was read but is not trusted.
     pub config_untrusted: bool,
@@ -738,6 +849,10 @@ pub struct RecordInputs<'a> {
     /// Paths (relative to the project root) whose content mobhook itself
     /// produced: generated hooks, bundled preset files, `create` templates.
     pub written: &'a [String],
+    /// Subset of `written` that are project-owned preset config files.
+    pub written_configs: &'a [String],
+    /// Paths mobhook deleted itself (generated hooks no longer configured).
+    pub removed: &'a [String],
     /// The command derived its output from mobhook.yaml.
     pub reads_config: bool,
     /// mobhook wrote mobhook.yaml itself (default template).
@@ -746,8 +861,15 @@ pub struct RecordInputs<'a> {
     pub base: Option<Manifest>,
 }
 
-/// Trust the current tree automatically only if every file mobhook did not
-/// write matches the last trusted state and the config it read is trusted.
+/// Trust the current tree automatically only if every difference from the
+/// last trusted state is mobhook's own output and the config it read is
+/// trusted. Pending (needs `mobhook trust`):
+/// - files mobhook did not write that were added, changed (content or exec
+///   bit) or removed;
+/// - project-owned preset configs mobhook (re)wrote over trusted content
+///   that was not itself a bundled default (e.g. a branch deleted a
+///   customised gitleaks.toml and mobhook recreated the default).
+///
 /// On first setup (nothing trusted yet) the current tree is trusted only when
 /// it consists solely of mobhook-written files (B12).
 pub fn record(project_root: &Path, inputs: RecordInputs<'_>) -> Result<Recorded> {
@@ -767,15 +889,30 @@ pub fn record(project_root: &Path, inputs: RecordInputs<'_>) -> Result<Recorded>
         None => store.last_tree()?.unwrap_or_default(),
     };
     let written: BTreeSet<&str> = inputs.written.iter().map(String::as_str).collect();
+    let configs: BTreeSet<&str> = inputs.written_configs.iter().map(String::as_str).collect();
+    let removed: BTreeSet<&str> = inputs.removed.iter().map(String::as_str).collect();
     let mut pending = Diff::default();
     for (p, e) in &tree.entries {
+        let old = base.get(p);
         if written.contains(p.as_str()) {
+            let overwrote_custom = configs.contains(p.as_str())
+                && old.is_some_and(|o| {
+                    o.sha256 != e.sha256 && !super::preset::is_bundled_config(p, &o.sha256)
+                });
+            if overwrote_custom {
+                pending.changed.push(p.clone());
+            }
             continue;
         }
-        match base.get(p) {
+        match old {
             None => pending.added.push(p.clone()),
-            Some(b) if b.sha256 != e.sha256 => pending.changed.push(p.clone()),
+            Some(b) if b != e => pending.changed.push(p.clone()),
             Some(_) => {}
+        }
+    }
+    for p in base.keys() {
+        if !tree.entries.contains_key(p) && !removed.contains(p.as_str()) {
+            pending.removed.push(p.clone());
         }
     }
 
@@ -820,7 +957,7 @@ pub fn untrusted_message(untrusted: &[(String, &'static str)]) -> String {
         "These entries in .mobhook/ can never be trusted (only regular files are allowed):",
     );
     for (p, why) in untrusted {
-        msg.push_str(&format!("\n  {p} ({why})"));
+        msg.push_str(&format!("\n  {} ({why})", super::review::sanitize(p)));
     }
     msg
 }
@@ -916,6 +1053,39 @@ mod tests {
     }
 
     #[test]
+    fn info_b_dispatcher_bin_round_trips_newlines_and_quotes() {
+        for bin in ["/opt/a\nb/mobhook", "/x/it's/mobhook", "/plain/mobhook"] {
+            let script = dispatcher_script("pre-commit", Some(Path::new(bin)));
+            assert_eq!(dispatcher_bin(&script).as_deref(), Some(bin), "{bin:?}");
+            let out = Command::new("sh")
+                .arg("-n")
+                .arg("-c")
+                .arg(&script)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+    }
+
+    #[test]
+    fn m3_binary_inside_the_repo_is_never_chosen() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = tmp.path().canonicalize().unwrap().join("repo");
+        fs::create_dir_all(repo.join("tools")).unwrap();
+        let inside = repo.join("tools/mobhook");
+        fs::write(&inside, "x").unwrap();
+        let roots = vec![repo.clone()];
+        assert_eq!(
+            choose_binary_path(Some(&inside), &inside, None, &roots),
+            None
+        );
+        // Reached through a symlink from outside: still inside once resolved.
+        let link = tmp.path().join("mobhook-link");
+        std::os::unix::fs::symlink(&inside, &link).unwrap();
+        assert!(is_inside(&link, &roots));
+    }
+
+    #[test]
     fn dispatcher_is_valid_sh_and_embeds_bin() {
         let bin = Path::new("/opt/it's here/mobhook");
         let script = dispatcher_script("pre-push", Some(bin));
@@ -946,12 +1116,18 @@ mod tests {
         let path_env =
             std::ffi::OsString::from(format!("relative:{}", prefix.join("bin").display()));
         assert_eq!(
-            choose_binary_path(Some(Path::new("mobhook")), &exe, Some(&path_env)),
+            choose_binary_path(Some(Path::new("mobhook")), &exe, Some(&path_env), &[]),
             Some(stable.clone())
         );
         // current_exe resolved into the Cellar, argv0 unhelpful.
-        assert_eq!(choose_binary_path(None, &exe, None), Some(stable.clone()));
+        assert_eq!(
+            choose_binary_path(None, &exe, None, &[]),
+            Some(stable.clone())
+        );
         // Invoked by the stable absolute path.
-        assert_eq!(choose_binary_path(Some(&stable), &exe, None), Some(stable));
+        assert_eq!(
+            choose_binary_path(Some(&stable), &exe, None, &[]),
+            Some(stable)
+        );
     }
 }

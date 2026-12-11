@@ -3,6 +3,8 @@ use std::fs;
 use std::io::{BufRead, IsTerminal, Write};
 
 use crate::commands::hook_run::toplevel;
+use crate::core::config::MobhookConfig;
+use crate::core::hook_manager::HookManager;
 use crate::core::logger::Logger;
 use crate::core::review;
 use crate::core::trust::{self, GitDirs, CONFIG_FILE, HOOKS_DIR_NAME};
@@ -15,6 +17,11 @@ const MAX_TOTAL_LINES: usize = 2000;
 pub fn run(yes: bool) -> Result<()> {
     let logger = Logger::new(false);
     logger.header("mobhook trust");
+    if std::env::var_os("MOBHOOK_IN_HOOK").is_some() {
+        anyhow::bail!(
+            "Refusing to trust from inside a running hook: run \"mobhook trust\" yourself"
+        );
+    }
 
     let root = toplevel()?;
     let dirs = GitDirs::locate(&root)?;
@@ -38,6 +45,7 @@ pub fn run(yes: bool) -> Result<()> {
         if let Some(c) = &config {
             store.add_config(c)?;
         }
+        activate_trusted(&root, &logger)?;
         logger.success("Nothing to trust: .mobhook/ and mobhook.yaml are already trusted.");
         return Ok(());
     }
@@ -171,5 +179,16 @@ pub fn run(yes: bool) -> Result<()> {
             ""
         }
     ));
+    activate_trusted(&root, &logger)?;
     Ok(())
+}
+
+/// mobhook.yaml is trusted now: install/remove dispatchers to match it.
+fn activate_trusted(root: &std::path::Path, logger: &Logger) -> Result<()> {
+    let path = root.join(CONFIG_FILE);
+    if !path.exists() {
+        return Ok(());
+    }
+    let config = MobhookConfig::load(&path)?;
+    HookManager::with_logger(root, logger).activate(&config)
 }

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
-use std::path::PathBuf;
-use std::process::Command;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 
 /// Tools a bundled preset needs on PATH: (tool, preset, install hint).
 /// mobhook never installs them, and neither does the preset: the security
@@ -28,22 +28,70 @@ pub const PRESET_TOOLS: &[(&str, &str, &str)] = &[
 /// Where a tool was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolLocation {
-    /// On PATH, at this absolute path: the hooks will find it.
+    /// In an absolute PATH directory.
     OnPath(PathBuf),
-    /// Only in ~/.mobhook/bin (written by mobhook <= 0.4): NOT on PATH, so
-    /// the hooks will not find it.
+    /// Not on PATH, but in a standard install directory the security hook
+    /// appends to PATH (see `extra_tool_dirs`).
+    ExtraDir(PathBuf),
+    /// Only in ~/.mobhook/bin (written by mobhook <= 0.4): NOT searched by
+    /// the hooks.
     LegacyBinOnly(PathBuf),
     Missing,
 }
 
+/// Directories the security hook appends to PATH, mirroring
+/// presets/security/script.sh: MOBHOOK_EXTRA_TOOL_DIRS (space-separated)
+/// when set, otherwise /opt/homebrew/bin, /usr/local/bin, ~/.local/bin.
+/// Only absolute, existing directories count.
+pub fn extra_tool_dirs() -> Vec<PathBuf> {
+    let dirs: Vec<PathBuf> = match std::env::var_os("MOBHOOK_EXTRA_TOOL_DIRS") {
+        Some(v) => v
+            .to_string_lossy()
+            .split_whitespace()
+            .map(PathBuf::from)
+            .collect(),
+        None => {
+            let home = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/nonexistent"));
+            vec![
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/local/bin"),
+                home.join(".local/bin"),
+            ]
+        }
+    };
+    dirs.into_iter()
+        .filter(|d| d.is_absolute() && d.is_dir())
+        .collect()
+}
+
+fn executable_in(dir: &Path, name: &str) -> Option<PathBuf> {
+    let p = dir.join(name);
+    let meta = std::fs::metadata(&p).ok()?;
+    (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then_some(p)
+}
+
 pub fn locate_tool(name: &str) -> ToolLocation {
-    if let Some(p) = which(name) {
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| {
+            std::env::split_paths(&p)
+                .filter(|d| d.is_absolute())
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(p) = path_dirs.iter().find_map(|d| executable_in(d, name)) {
         return ToolLocation::OnPath(p);
     }
+    if let Some(p) = extra_tool_dirs()
+        .iter()
+        .find_map(|d| executable_in(d, name))
+    {
+        return ToolLocation::ExtraDir(p);
+    }
     if let Ok(bin_dir) = mobhook_bin_dir() {
-        let cached = bin_dir.join(name);
-        if cached.is_file() {
-            return ToolLocation::LegacyBinOnly(cached);
+        if let Some(p) = executable_in(&bin_dir, name) {
+            return ToolLocation::LegacyBinOnly(p);
         }
     }
     ToolLocation::Missing
@@ -63,19 +111,12 @@ pub fn mobhook_bin_dir() -> Result<PathBuf> {
     Ok(mobhook_home_from(dirs::home_dir())?.join("bin"))
 }
 
-/// The tool's absolute path on PATH, if any.
+/// Where the hooks will find the tool (PATH or an appended install dir).
 pub fn find_tool(name: &str) -> Option<PathBuf> {
-    which(name)
-}
-
-/// Find a binary on PATH.
-fn which(name: &str) -> Option<PathBuf> {
-    Command::new("which")
-        .arg(name)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+    match locate_tool(name) {
+        ToolLocation::OnPath(p) | ToolLocation::ExtraDir(p) => Some(p),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
