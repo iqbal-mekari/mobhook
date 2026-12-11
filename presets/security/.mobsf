@@ -1,8 +1,9 @@
 ---
-# mobsfscan configuration file
+# mobsfscan configuration file (checked against mobsfscan 1.2.0 / libsast 3.2.0)
 # https://github.com/MobSF/mobsfscan#configure-mobsfscan
+# Project-owned: `mobhook update` keeps this file.
 
-# Files to ignore (glob patterns)
+# Files to ignore (fnmatch patterns on the file NAME)
 ignore-filenames:
   - "*.g.dart"
   - "*.freezed.dart"
@@ -10,31 +11,27 @@ ignore-filenames:
   - "*.mocks.dart"
   # Credential-bearing files (google-services.json, GoogleService-Info.plist,
   # .env*) are deliberately NOT ignored here: a tracked copy must be scanned.
-  # Keep untracked ones out of the repo via .gitignore.
   - "strings.xml"    # Android resource files; DOCTYPE+ENTITY causes XML parse warnings; gitleaks handles secrets
 
-# Directories to skip
-# UNVERIFIED: whether mobsfscan matches ignore-paths as whole path segments or as
-# substrings could not be confirmed here; keep entries specific (e.g. avoid
-# short names like "test" if directories such as "contest" exist in your repo).
+# Paths to skip. VERIFIED (libsast 3.2.0 scanner.py): an entry is a plain
+# SUBSTRING test against the file's path, e.g. "build" would also skip every
+# build.gradle and "test" every *_test.dart or "attestation" file. Entries
+# therefore end with "/" so they only match directory names; a "test/" entry
+# still also matches e.g. "contest/" or "latest/".
 ignore-paths:
-  - test
-  - test_driver
-  - integration_test
-  - samples
-  - examples
-  - build
-  - .dart_tool
-  - .gradle
-  - node_modules
-  - Pods
-  - .git
-  - .hook-reports
-  - .mobhook-ci
-  - qa_tools
-  - TalentaTests
+  - test/
+  - test_driver/
+  - integration_test/
+  - build/
+  - .dart_tool/
+  - .gradle/
+  - node_modules/
+  - Pods/
+  - .git/
+  - .hook-reports/
+  - .mobhook-ci/
 
-# Rules to ignore (INFO-level best practices that may not apply)
+# Rules to ignore. Every id below exists in mobsfscan 1.2.0.
 ignore-rules:
   - android_certificate_transparency  # Certificate transparency is optional
   - android_safetynet_api             # SafetyNet is deprecated, Play Integrity is replacement
@@ -43,7 +40,6 @@ ignore-rules:
   - android_detect_tapjacking         # Tapjacking protection depends on app requirements
   - android_certificate_pinning       # Certificate pinning depends on app requirements
   - android_kotlin_hardcoded          # Gitleaks handles secret detection with better entropy checks
-  - android_java_hardcoded            # Gitleaks handles secret detection with better entropy checks
   - ios_hardcoded_secret              # Gitleaks handles secret detection with better entropy checks
 
 # Minimum severity to report (only WARNING and above will be reported)
