@@ -93,20 +93,14 @@ hooks:
 }
 
 #[test]
-fn test_setup_sets_hooks_path() {
+fn test_b1_setup_uses_default_git_hooks_dir() {
     let (_dir, root) = common::create_temp_git_repo();
     let mgr = HookManager::new(&root);
     mgr.setup().unwrap();
-
-    let output = std::process::Command::new("git")
-        .args(["-C", root.to_str().unwrap(), "config", "core.hooksPath"])
-        .output()
-        .unwrap();
-    let hooks_path = String::from_utf8(output.stdout).unwrap();
-    // F4: hooks run through untracked dispatchers in the git dir, never
-    // straight from the tracked .mobhook/ directory.
-    let expected = root.join(".git/mobhook/hooks").canonicalize().unwrap();
-    assert_eq!(Path::new(hooks_path.trim()), expected);
+    // B1: git runs hooks from <git-common-dir>/hooks (survives moving the
+    // checkout), never from the tracked .mobhook/ directory.
+    let expected = root.join(".git/hooks").canonicalize().unwrap();
+    assert_eq!(mgr.effective_hooks_dir().unwrap(), expected);
 }
 
 #[test]
@@ -666,14 +660,16 @@ fn test_generated_hooks_pass_bash_syntax_check_for_every_hook_type() {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
-        let dispatcher = mobhook::core::trust::dispatcher_script(hook_type);
-        let out = Command::new("sh")
-            .arg("-n")
-            .arg("-c")
-            .arg(&dispatcher)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "dispatcher {hook_type}");
+        for bin in [None, Some(Path::new("/usr/local/bin/mob hook's"))] {
+            let dispatcher = mobhook::core::trust::dispatcher_script(hook_type, bin);
+            let out = Command::new("sh")
+                .arg("-n")
+                .arg("-c")
+                .arg(&dispatcher)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "dispatcher {hook_type}");
+        }
     }
 }
 
@@ -752,7 +748,10 @@ fn test_f7_remove_leaves_foreign_hooks_path_alone() {
 #[test]
 fn test_f7_git_config_failure_is_an_error() {
     let (_dir, root) = nested_repo();
-    // A held lock makes every `git config` write fail.
+    // A foreign value must be unset; a held lock makes that write fail.
+    assert!(git_in(&root, &["config", "core.hooksPath", ".husky"])
+        .status
+        .success());
     fs::write(root.join(".git/config.lock"), "").unwrap();
     let err = HookManager::new(&root).setup().unwrap_err();
     assert!(format!("{err:#}").contains("core.hooksPath"), "{err:#}");

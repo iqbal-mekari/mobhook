@@ -100,14 +100,53 @@ fn f3_fetch_and_update_restore_preset_scripts_keep_config() {
         assert!(!stdout(&out).contains("changed: .mobhook/security/script.sh"));
     }
 
-    // doctor: config drift is only a note once trusted.
+    // doctor: an unreviewed customised config is an issue, with a way to see the diff.
     ok(mobhook(&sb, &root, &["trust", "--yes"]));
-    let out = ok(mobhook(&sb, &root, &["doctor"]));
+    let out = mobhook(&sb, &root, &["doctor"]);
+    assert!(!out.status.success(), "{}", stdout(&out));
     assert!(
-        stdout(&out).contains("differs from the bundled default"),
+        stdout(&out).contains("mobhook diff-preset security"),
         "{}",
         stdout(&out)
     );
+    let out = ok(mobhook(&sb, &root, &["diff-preset", "security"]));
+    assert!(
+        stdout(&out).contains("+# project tuning"),
+        "{}",
+        stdout(&out)
+    );
+
+    // Acknowledged with the reviewed-against marker: only a note.
+    let marker = format!(
+        "# mobhook: reviewed-against {}\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    fs::write(
+        sec.join("gitleaks.toml"),
+        format!("{marker}# project tuning\n"),
+    )
+    .unwrap();
+    ok(mobhook(&sb, &root, &["trust", "--yes"]));
+    let out = ok(mobhook(&sb, &root, &["doctor"]));
+    assert!(
+        stdout(&out).contains("marked as reviewed"),
+        "{}",
+        stdout(&out)
+    );
+    // A marker for another version does not count.
+    fs::write(
+        sec.join("gitleaks.toml"),
+        "# mobhook: reviewed-against 0.0.1\n# x\n",
+    )
+    .unwrap();
+    ok(mobhook(&sb, &root, &["trust", "--yes"]));
+    assert!(!mobhook(&sb, &root, &["doctor"]).status.success());
+    fs::write(
+        sec.join("gitleaks.toml"),
+        format!("{marker}# project tuning\n"),
+    )
+    .unwrap();
+    ok(mobhook(&sb, &root, &["trust", "--yes"]));
 
     // doctor: a tampered preset script is an issue.
     fs::write(sec.join("script.sh"), "#!/bin/bash\nexit 0\n").unwrap();
@@ -153,11 +192,11 @@ fn f8_doctor_exit_code_reflects_issues() {
     ok(mobhook(&sb, &root, &["init"]));
     ok(mobhook(&sb, &root, &["doctor"]));
 
-    fs::remove_file(root.join(".git/mobhook/hooks/pre-push")).unwrap();
+    fs::remove_file(root.join(".git/hooks/pre-push")).unwrap();
     let out = mobhook(&sb, &root, &["doctor"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(
-        stdout(&out).contains("Dispatcher for pre-push"),
+        stdout(&out).contains(".git/hooks/pre-push: mobhook dispatcher missing"),
         "{}",
         stdout(&out)
     );
@@ -223,4 +262,57 @@ fn readme_promise_init_and_update_use_no_network() {
     let out = ok(mobhook(&sb, &root, &["update"]));
     assert!(stdout(&out).contains("not cached"), "{}", stdout(&out));
     assert!(!sb.home.join(".mobhook/cache").exists());
+}
+
+/// Old bundled gitleaks.toml from git history, if tags are available
+/// (shallow CI clones have none).
+fn old_bundled(path: &str) -> Option<Vec<u8>> {
+    let out = std::process::Command::new("git")
+        .args([
+            "-C",
+            env!("CARGO_MANIFEST_DIR"),
+            "show",
+            &format!("v0.4.2:{path}"),
+        ])
+        .output()
+        .ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
+#[test]
+fn preset_config_old_bundled_default_is_upgraded_customised_is_kept() {
+    let sb = Sandbox::new(BIN);
+    let root = sb.repo("repo");
+    ok(mobhook(&sb, &root, &["init"]));
+    let sec = root.join(".mobhook/security");
+    let current = fs::read(sec.join("gitleaks.toml")).unwrap();
+
+    match old_bundled("presets/security/gitleaks.toml") {
+        Some(old) => {
+            fs::write(sec.join("gitleaks.toml"), &old).unwrap();
+            let doctor = mobhook(&sb, &root, &["doctor"]);
+            assert!(
+                stdout(&doctor).contains("outdated bundled default"),
+                "{}",
+                stdout(&doctor)
+            );
+            let out = ok(mobhook(&sb, &root, &["update"]));
+            assert!(
+                stdout(&out).contains("Replaced outdated bundled"),
+                "{}",
+                stdout(&out)
+            );
+            assert_eq!(fs::read(sec.join("gitleaks.toml")).unwrap(), current);
+            // Upgraded content is the bundle's own: trusted without a prompt.
+            assert!(!stdout(&out).contains("will not run"), "{}", stdout(&out));
+        }
+        None => eprintln!("skipping old-default upgrade check: no v0.4.2 tag in this clone"),
+    }
+
+    fs::write(sec.join("gitleaks.toml"), "# customised\n").unwrap();
+    ok(mobhook(&sb, &root, &["update"]));
+    assert_eq!(
+        fs::read_to_string(sec.join("gitleaks.toml")).unwrap(),
+        "# customised\n"
+    );
 }

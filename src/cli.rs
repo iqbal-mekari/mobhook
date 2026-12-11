@@ -44,11 +44,16 @@ pub enum Commands {
     },
     /// List available presets and custom hooks
     List,
-    /// Review changes to .mobhook/ and mark them as trusted to run
+    /// Review changes to .mobhook/ and mobhook.yaml, then trust them
     Trust {
         /// Trust without asking (non-interactive)
         #[arg(short, long)]
         yes: bool,
+    },
+    /// Show how a preset's config files differ from the bundled defaults
+    DiffPreset {
+        /// Preset name, e.g. security
+        preset: String,
     },
     /// Remove mobhook entirely from the project
     Remove,
@@ -82,6 +87,7 @@ pub fn run() -> Result<()> {
         } => crate::commands::fetch::run(preset, allow_bundled_fallback),
         Commands::List => crate::commands::list::run(),
         Commands::Trust { yes } => crate::commands::trust::run(yes),
+        Commands::DiffPreset { preset } => crate::commands::diff_preset::run(&preset),
         Commands::Remove => crate::commands::remove::run(),
         Commands::Doctor => crate::commands::doctor::run(),
         Commands::HookRun { hook_type, args } => crate::commands::hook_run::run(&hook_type, args),

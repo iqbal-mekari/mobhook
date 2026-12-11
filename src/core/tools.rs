@@ -2,23 +2,52 @@ use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::process::Command;
 
-/// Scanners used by the bundled presets, with an accurate install hint.
-/// mobhook itself never installs them: the security preset script offers an
-/// interactive install the first time it runs without them.
-pub const TOOL_HINTS: &[(&str, &str)] = &[
+/// Tools a bundled preset needs on PATH: (tool, preset, install hint).
+/// mobhook never installs them, and neither does the preset: the security
+/// hook blocks the push and prints the install command when one is missing.
+pub const PRESET_TOOLS: &[(&str, &str, &str)] = &[
+    ("gitleaks", "security", "brew install gitleaks"),
+    ("mobsfscan", "security", "pipx install mobsfscan"),
     (
-        "gitleaks",
-        "install it (e.g. `brew install gitleaks`); the security preset offers to install it interactively when it runs",
+        "semgrep",
+        "security",
+        "pipx install semgrep (mobsfscan runs it)",
     ),
     (
-        "mobsfscan",
-        "install it (e.g. `pipx install mobsfscan`); the security preset offers to install it interactively when it runs",
+        "jq",
+        "security",
+        "brew install jq (the hook and the CI scan read reports with it)",
     ),
     (
         "flutter",
-        "needed by the flutter-test preset: https://flutter.dev/docs/get-started/install",
+        "flutter-test",
+        "https://flutter.dev/docs/get-started/install",
     ),
 ];
+
+/// Where a tool was found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolLocation {
+    /// On PATH, at this absolute path: the hooks will find it.
+    OnPath(PathBuf),
+    /// Only in ~/.mobhook/bin (written by mobhook <= 0.4): NOT on PATH, so
+    /// the hooks will not find it.
+    LegacyBinOnly(PathBuf),
+    Missing,
+}
+
+pub fn locate_tool(name: &str) -> ToolLocation {
+    if let Some(p) = which(name) {
+        return ToolLocation::OnPath(p);
+    }
+    if let Ok(bin_dir) = mobhook_bin_dir() {
+        let cached = bin_dir.join(name);
+        if cached.is_file() {
+            return ToolLocation::LegacyBinOnly(cached);
+        }
+    }
+    ToolLocation::Missing
+}
 
 /// ~/.mobhook for the given home dir. Without a home dir we fail closed rather
 /// than fall back to a shared, world-writable location such as /tmp.
@@ -34,14 +63,8 @@ pub fn mobhook_bin_dir() -> Result<PathBuf> {
     Ok(mobhook_home_from(dirs::home_dir())?.join("bin"))
 }
 
-/// Check if a tool is available on PATH or in ~/.mobhook/bin/.
+/// The tool's absolute path on PATH, if any.
 pub fn find_tool(name: &str) -> Option<PathBuf> {
-    if let Ok(bin_dir) = mobhook_bin_dir() {
-        let cached = bin_dir.join(name);
-        if cached.exists() {
-            return Some(cached);
-        }
-    }
     which(name)
 }
 
@@ -71,10 +94,24 @@ mod tests {
     }
 
     #[test]
-    fn f17_hints_do_not_promise_auto_install() {
-        for (name, hint) in TOOL_HINTS {
-            assert!(!hint.contains("auto-"), "{name}: {hint}");
-            assert!(!hint.contains("on first use"), "{name}: {hint}");
+    fn f17_hints_do_not_promise_any_install() {
+        for (name, _, hint) in PRESET_TOOLS {
+            for bad in ["auto-", "on first use", "offers", "interactive"] {
+                assert!(!hint.contains(bad), "{name}: {hint}");
+            }
         }
+        let names: Vec<&str> = PRESET_TOOLS.iter().map(|t| t.0).collect();
+        for required in ["gitleaks", "mobsfscan", "semgrep", "jq"] {
+            assert!(names.contains(&required), "{required}");
+        }
+    }
+
+    #[test]
+    fn f17_legacy_bin_is_not_reported_as_available() {
+        // `which` runs against the real PATH; a name that cannot exist.
+        assert_eq!(
+            locate_tool("mobhook-no-such-tool-xyz"),
+            ToolLocation::Missing
+        );
     }
 }

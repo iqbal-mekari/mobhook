@@ -19,7 +19,7 @@ pub fn run(verbose: bool) -> Result<()> {
     let config = MobhookConfig::load(&config_path)?;
 
     logger.info("Regenerating .mobhook/ from mobhook.yaml...");
-    super::regenerate(&project_root, &config, &logger)?;
+    super::regenerate(&project_root, &config, &logger, false)?;
 
     logger.line();
     logger.success("Update complete!");

@@ -23,9 +23,11 @@ pub fn run(force: bool, verbose: bool, path: Option<String>) -> Result<()> {
     mgr.validate_git_repo()?;
 
     let config_path = project_root.join("mobhook.yaml");
+    let mut authored = false;
     if config_path.exists() {
         if force {
             fs::write(&config_path, MobhookConfig::default_yaml())?;
+            authored = true;
             logger.success("Recreated mobhook.yaml (--force)");
         } else {
             logger.info("mobhook.yaml already exists -- using existing config.");
@@ -33,6 +35,7 @@ pub fn run(force: bool, verbose: bool, path: Option<String>) -> Result<()> {
         }
     } else {
         fs::write(&config_path, MobhookConfig::default_yaml())?;
+        authored = true;
         logger.success("Created mobhook.yaml");
     }
 
@@ -41,7 +44,7 @@ pub fn run(force: bool, verbose: bool, path: Option<String>) -> Result<()> {
     let config = MobhookConfig::load(&config_path)?;
 
     logger.info("Generating .mobhook/ hooks...");
-    super::regenerate(&project_root, &config, &logger)?;
+    super::regenerate(&project_root, &config, &logger, authored)?;
     mgr.setup()?;
 
     // Remote rules are only fetched by `mobhook fetch`, which syncs on demand.
@@ -70,12 +73,15 @@ fn check_required_tools(logger: &Logger) {
     logger.info("Checking required tools...");
     logger.line();
 
-    for (name, hint) in tools::TOOL_HINTS {
-        if tools::find_tool(name).is_some() {
-            logger.success(&format!("{name} found"));
-        } else {
-            logger.warn(&format!("{name} not found"));
-            logger.detail(&format!("  {hint}"));
+    for (name, preset, hint) in tools::PRESET_TOOLS {
+        match tools::find_tool(name) {
+            Some(path) => logger.success(&format!("{name} found at {}", path.display())),
+            None => {
+                logger.warn(&format!(
+                    "{name} not found on PATH (needed by the {preset} preset)"
+                ));
+                logger.detail(&format!("  install: {hint}"));
+            }
         }
     }
 }

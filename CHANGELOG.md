@@ -10,9 +10,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Security hardening release. Several defaults change; see **Upgrading** below.
 
 ### Security
-- Hooks no longer run code from the branch you have checked out. `core.hooksPath` now points
-  to dispatchers in the git directory, which run `.mobhook/` only when it matches a trusted
-  manifest; new `mobhook trust` command. Untrusted changes fail closed.
+- Hooks no longer run code from the branch you have checked out. Dispatchers in `.git/hooks`
+  (`core.hooksPath` is left unset, so moving the checkout no longer silently disables hooks)
+  run `.mobhook/` only when its content matches a state you trusted; new `mobhook trust`
+  command, which shows the full content diff (immune to `.gitattributes` tricks) before
+  trusting. Every trusted state stays trusted per repository, so switching between reviewed
+  branches needs no new trust; a branch without the hook file runs nothing.
+- Untrusted `.mobhook/` fails closed for hooks that gate an action (`pre-commit`, `pre-push`,
+  ...); `post-*`, `reference-transaction`, `pre-auto-gc` and `fsmonitor-watchman` only warn
+  and run nothing, so git can no longer be wedged.
+- `mobhook.yaml` is part of what you trust: `update`/`init`/`fetch` no longer auto-trust hooks
+  generated from an untrusted config (a branch switching a step to `mode: warning` needs
+  `mobhook trust`). A first `init` in a repo with custom hook files asks for `mobhook trust`
+  instead of trusting them silently.
+- Dispatchers call mobhook by an absolute, upgrade-stable path with absolute fallbacks; a
+  relative `PATH` entry can no longer substitute a branch-supplied `mobhook`.
+- Hook steps run from a private, verified copy of `.mobhook/`, so a branch switch during a
+  long hook cannot swap in unverified steps. Files over 8 MiB are refused.
+- Preset config files (`gitleaks.toml`, `.mobsf`) that are an unmodified older bundled version
+  are replaced on `update`/`init`/`fetch`, so 0.4.x projects stop running the vulnerable
+  gitleaks config; a customised one is kept and reported by `doctor` until reviewed (new
+  `mobhook diff-preset`; acknowledge with a first line `# mobhook: reviewed-against
+  <version>`).
 - Built-in preset scripts are restored on `update`, `init` and `fetch`, so a tampered or stale
   preset script no longer survives regeneration. Preset config files stay project-owned.
 - `security` preset: custom gitleaks rules no longer replace gitleaks' built-in rules of the
@@ -57,11 +76,18 @@ Security hardening release. Several defaults change; see **Upgrading** below.
 - `mobhook init <path>` checks for a git repo before writing anything.
 - Hook status output goes to stderr (it broke `fsmonitor-watchman`).
 - `flutter-test` preset runs with `set -euo pipefail`.
+- URL fragments (`#...`) are redacted in error messages.
+- A repository path containing a newline no longer misplaces mobhook's state outside `.git`.
 
 ### Changed
 - `mobhook init` writes `mode: blocking` (was `warning`), matching the documented default.
 - `MOBHOOK=0` only skips hooks (with one stderr line); it no longer disables the CLI.
-- `mobhook doctor` exits 1 when it finds an issue.
+- `mobhook doctor` exits 1 when it finds an issue, and checks that `gitleaks`, `mobsfscan`,
+  `semgrep` and `jq` (security preset) and `flutter` (flutter-test) are on `PATH`, showing where.
+- Every command except `doctor` repairs a stale hook setup (missing or outdated dispatchers,
+  legacy `core.hooksPath`).
+- Existing `.git/hooks` files and a previous `core.hooksPath` are backed up and restored by
+  `mobhook remove`.
 - Jenkins-specific behaviour and wording removed from the CI scan script.
 - Dependencies updated to their latest compatible versions (`colored` 3, `clap` 4.6.10,
   `serde_json` 1.0.157, `flate2` 1.1.11, `bytes` 1.12.2, among others); unused `thiserror`
@@ -75,7 +101,8 @@ Security hardening release. Several defaults change; see **Upgrading** below.
 ### Upgrading
 - Run `mobhook update` once per clone to migrate from `core.hooksPath=.mobhook`, then commit
   the regenerated `.mobhook/`. Teammates run `mobhook trust` after pulling it.
-- `mobhook` must be on `PATH` wherever git runs (including GUI clients).
+- Customised `gitleaks.toml`/`.mobsf`: review with `mobhook diff-preset security`, then add
+  the `# mobhook: reviewed-against <version>` first line (needed again after each upgrade).
 - CI: the scan now fails on secrets; set `SECRET_SCAN_BLOCKING=false` only as a temporary
   opt-out. Runners need jq, curl, tar, pipx and Python 3.11–3.13.
 - Regenerate `.gitleaksignore` entries that contain absolute paths.
