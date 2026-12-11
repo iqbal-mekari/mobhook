@@ -42,6 +42,8 @@ pub struct RunReport {
     /// Preset config files replaced because they were an unmodified older
     /// bundled version.
     pub upgraded: Vec<String>,
+    /// Subset of `written` that are project-owned preset config files.
+    pub written_configs: Vec<String>,
 }
 
 /// Result of `apply`: the regeneration plus what still awaits `mobhook trust`.
@@ -105,7 +107,7 @@ impl<'a> HookManager<'a> {
     pub fn setup(&self) -> Result<()> {
         self.validate_git_repo()?;
         let dirs = GitDirs::locate(&self.project_root)?;
-        self.fix_hooks_path(&dirs)?;
+        self.fix_hooks_path(&dirs, true)?;
         self.ensure_gitignore_entry(".hook-reports/")?;
         self.remove_gitignore_entry(".mobhook/")?;
         Ok(())
@@ -209,6 +211,12 @@ impl<'a> HookManager<'a> {
             report
                 .written
                 .extend(r.bundled.iter().map(|f| format!("{prefix}{f}")));
+            report.written_configs.extend(
+                r.bundled
+                    .iter()
+                    .filter(|f| !f.ends_with(".sh"))
+                    .map(|f| format!("{prefix}{f}")),
+            );
             report
                 .from_remote
                 .extend(r.remote.iter().map(|f| format!("{prefix}{f}")));
@@ -299,7 +307,7 @@ impl<'a> HookManager<'a> {
     /// configured hook type there. Also repairs a stale or legacy setup.
     pub fn activate(&self, config: &MobhookConfig) -> Result<()> {
         let dirs = GitDirs::locate(&self.project_root)?;
-        self.fix_hooks_path(&dirs)?;
+        self.fix_hooks_path(&dirs, true)?;
         self.install_dispatchers(&dirs, config)?;
         let legacy = dirs.legacy_dispatcher_dir();
         if legacy.is_dir() {
@@ -326,18 +334,66 @@ impl<'a> HookManager<'a> {
             .any(|t| fs::read(dirs.hooks_dir().join(t)).is_ok_and(|c| is_dispatcher(&c))))
     }
 
-    /// Detect and repair a stale setup (moved repo, legacy core.hooksPath,
-    /// missing or outdated dispatchers) when mobhook is installed.
-    pub fn repair(&self, config: &MobhookConfig) -> Result<()> {
-        if self.is_installed()? {
-            self.activate(config)?;
+    /// Repair a stale setup. With a trusted mobhook.yaml this is `activate`
+    /// (missing dispatchers are re-added); otherwise `repair_existing`.
+    pub fn repair(&self) -> Result<()> {
+        if !self.is_installed()? {
+            return Ok(());
+        }
+        let dirs = GitDirs::locate(&self.project_root)?;
+        let trusted = trust::read_config(&self.project_root)?
+            .filter(|c| dirs.store().has_config(c))
+            .and_then(|c| MobhookConfig::parse(&String::from_utf8_lossy(&c)).ok());
+        match trusted {
+            Some(config) => self.activate(&config),
+            None => self.repair_existing(),
+        }
+    }
+
+    /// Repair a stale setup WITHOUT using an untrusted mobhook.yaml: migrate a legacy or
+    /// moved mobhook core.hooksPath and rewrite the dispatchers that already
+    /// exist (content, binary path). Dispatchers are only added or removed,
+    /// and user hooks only backed up, from a trusted mobhook.yaml (`activate`
+    /// via update/init/trust), so an untrusted branch config cannot switch a
+    /// gate off or displace hooks.
+    pub fn repair_existing(&self) -> Result<()> {
+        if !self.is_installed()? {
+            return Ok(());
+        }
+        let dirs = GitDirs::locate(&self.project_root)?;
+        self.fix_hooks_path(&dirs, false)?;
+        let dir = dirs.hooks_dir();
+        let bin = trust::stable_binary_path(&dirs.repo_roots());
+        for hook_type in crate::core::validate::SUPPORTED_HOOK_TYPES {
+            let path = dir.join(hook_type);
+            let is_ours = fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
+                && fs::read(&path).is_ok_and(|c| is_dispatcher(&c));
+            if !is_ours {
+                continue;
+            }
+            let Some(bin) = bin.as_deref() else {
+                self.log_warn(
+                    "mobhook is running from inside this repository: dispatchers were not rewritten",
+                );
+                return Ok(());
+            };
+            let script = dispatcher_script(hook_type, Some(bin));
+            if fs::read(&path).ok().as_deref() != Some(script.as_bytes()) {
+                write_atomic(&dir, hook_type, script.as_bytes(), true)?;
+                self.log_success(&format!("Repaired dispatcher .git/hooks/{hook_type}"));
+            }
+        }
+        let legacy = dirs.legacy_dispatcher_dir();
+        if legacy.is_dir() {
+            fs::remove_dir_all(&legacy).ok();
         }
         Ok(())
     }
 
-    /// Regenerate, activate the dispatchers and record trust: mobhook's own
+    /// Regenerate, record trust, then install the dispatchers: mobhook's own
     /// output is trusted only when the mobhook.yaml it was generated from is
-    /// trusted and every other file matches the last trusted state.
+    /// trusted and every other file matches the last trusted state. With an
+    /// untrusted mobhook.yaml only existing dispatchers are repaired.
     pub fn apply(
         &self,
         config: &MobhookConfig,
@@ -353,16 +409,24 @@ impl<'a> HookManager<'a> {
             (pre.untrusted.is_empty() && store.has_tree(&pre.entries)).then_some(pre.entries);
 
         let report = self.run_with(config, presets, source)?;
-        self.activate(config)?;
         let recorded = trust::record(
             &self.project_root,
             RecordInputs {
                 written: &report.written,
+                written_configs: &report.written_configs,
+                removed: &report.removed,
                 reads_config: true,
                 config_authored,
                 base,
             },
         )?;
+        let config_trusted =
+            trust::read_config(&self.project_root)?.is_some_and(|c| store.has_config(&c));
+        if config_trusted {
+            self.activate(config)?;
+        } else {
+            self.repair_existing()?;
+        }
         Ok(Applied { report, recorded })
     }
 
@@ -393,10 +457,22 @@ impl<'a> HookManager<'a> {
                     .with_context(|| format!("Failed to remove {}", path.display()))?;
             }
             let backup = backups.join(hook_type);
-            if fs::symlink_metadata(&backup).is_ok() && fs::symlink_metadata(&path).is_err() {
+            if fs::symlink_metadata(&backup).is_err() {
+                continue;
+            }
+            if fs::symlink_metadata(&path).is_err() {
                 fs::rename(&backup, &path)
                     .with_context(|| format!("Failed to restore {}", path.display()))?;
                 self.log_success(&format!("Restored your previous .git/hooks/{hook_type}"));
+            } else {
+                // Another tool wrote this hook since: keep both.
+                let kept = free_name(&dirs.hooks_dir(), &format!("{hook_type}.mobhook-backup"));
+                fs::rename(&backup, &kept)
+                    .with_context(|| format!("Failed to keep {}", kept.display()))?;
+                self.log_warn(&format!(
+                    ".git/hooks/{hook_type} was replaced by another tool; your earlier hook was kept as {}",
+                    kept.display()
+                ));
             }
         }
         self.log_success("Removed the hook dispatchers");
@@ -609,7 +685,7 @@ impl<'a> HookManager<'a> {
     /// is saved and restored by `mobhook remove`. Only when a global or system
     /// core.hooksPath would override the default dir is a local absolute
     /// value set (repaired by every mobhook command if the repo moves).
-    fn fix_hooks_path(&self, dirs: &GitDirs) -> Result<()> {
+    fn fix_hooks_path(&self, dirs: &GitDirs, full: bool) -> Result<()> {
         let hooks = dirs.hooks_dir();
         ensure_real_dir(&hooks)?;
         let hooks_canon = hooks.canonicalize().unwrap_or(hooks.clone());
@@ -623,6 +699,12 @@ impl<'a> HookManager<'a> {
                         hooks.display()
                     ));
                 }
+            }
+            Some(v) if !full => {
+                self.log_warn(&format!(
+                    "core.hooksPath is {v:?}: git will not run mobhook's dispatchers. Run \"mobhook update\" to switch back."
+                ));
+                return Ok(());
             }
             Some(v) => {
                 let file = dirs.previous_hooks_path_file();
@@ -667,7 +749,15 @@ impl<'a> HookManager<'a> {
             .filter(|(_, h)| !h.order.is_empty())
             .map(|(t, _)| t.as_str())
             .collect();
-        let bin = trust::stable_binary_path();
+        let bin = trust::stable_binary_path(&dirs.repo_roots());
+        if bin.is_none() && !configured.is_empty() {
+            anyhow::bail!(
+                "mobhook is running from inside this repository ({}): a branch could replace it. Install mobhook outside the repository and run it from there.",
+                std::env::current_exe()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            );
+        }
 
         for hook_type in crate::core::validate::SUPPORTED_HOOK_TYPES {
             let path = dir.join(hook_type);
@@ -763,6 +853,18 @@ impl<'a> HookManager<'a> {
         }
         Ok(())
     }
+}
+
+/// `dir/name`, or `dir/name.N` for the first N that does not exist yet.
+fn free_name(dir: &Path, name: &str) -> PathBuf {
+    let first = dir.join(name);
+    if fs::symlink_metadata(&first).is_err() {
+        return first;
+    }
+    (1..)
+        .map(|n| dir.join(format!("{name}.{n}")))
+        .find(|p| fs::symlink_metadata(p).is_err())
+        .unwrap_or(first)
 }
 
 /// Values of core.hooksPath that mobhook itself has set: the legacy

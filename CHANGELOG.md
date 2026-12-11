@@ -24,7 +24,14 @@ Security hardening release. Several defaults change; see **Upgrading** below.
   `mobhook trust`). A first `init` in a repo with custom hook files asks for `mobhook trust`
   instead of trusting them silently.
 - Dispatchers call mobhook by an absolute, upgrade-stable path with absolute fallbacks; a
-  relative `PATH` entry can no longer substitute a branch-supplied `mobhook`.
+  relative `PATH` entry or a `mobhook` inside the repository can no longer substitute a
+  branch-supplied binary, and a pre-0.5.0 mobhook found as a fallback is reported, not run.
+- Deleting `.mobhook/<hook>` from an otherwise untrusted state no longer opens the gate;
+  advisory hooks (`post-*`, `reference-transaction`, ...) never fail git on mobhook errors.
+- `update` no longer auto-trusts deleted files, exec-bit changes, or a default preset config
+  recreated over a customised trusted one. Review output escapes invisible Unicode (bidi)
+  characters. `mobhook trust` refuses to run inside a hook (`MOBHOOK_IN_HOOK`). Private run
+  copies are 0700 and stale ones are pruned.
 - Hook steps run from a private, verified copy of `.mobhook/`, so a branch switch during a
   long hook cannot swap in unverified steps. Files over 8 MiB are refused.
 - Preset config files (`gitleaks.toml`, `.mobsf`) that are an unmodified older bundled version
@@ -89,11 +96,14 @@ Security hardening release. Several defaults change; see **Upgrading** below.
 - `mobhook init` writes `mode: blocking` (was `warning`), matching the documented default.
 - `MOBHOOK=0` only skips hooks (with one stderr line); it no longer disables the CLI.
 - `mobhook doctor` exits 1 when it finds an issue, and checks that `gitleaks`, `mobsfscan`,
-  `semgrep` and `jq` (security preset) and `flutter` (flutter-test) are on `PATH`, showing where.
-- Every command except `doctor` repairs a stale hook setup (missing or outdated dispatchers,
-  legacy `core.hooksPath`).
+  `semgrep` and `jq` (security preset) and `flutter` (flutter-test) are on `PATH` or in the
+  directories the security hook appends (`/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`,
+  or `MOBHOOK_EXTRA_TOOL_DIRS`), showing where each was found.
+- Every command except `doctor` repairs a stale hook setup (outdated dispatchers, legacy
+  `core.hooksPath`); dispatchers are only added or removed from a trusted `mobhook.yaml`, so an
+  untrusted branch config cannot switch a gate off or displace your own hooks.
 - Existing `.git/hooks` files and a previous `core.hooksPath` are backed up and restored by
-  `mobhook remove`.
+  `mobhook remove` (kept as `<hook>.mobhook-backup` if another tool rewrote the hook since).
 - Jenkins-specific behaviour and wording removed from the CI scan script.
 - Dependencies updated to their latest compatible versions (`colored` 3, `clap` 4.6.10,
   `serde_json` 1.0.157, `flate2` 1.1.11, `bytes` 1.12.2, among others); unused `thiserror`

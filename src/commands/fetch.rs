@@ -107,10 +107,17 @@ pub fn run(preset_name: Option<String>, allow_bundled_fallback: bool) -> Result<
         .iter()
         .map(|f| format!(".mobhook/{name}/{f}"))
         .collect();
+    let written_configs: Vec<String> = written
+        .iter()
+        .filter(|p| !p.ends_with(".sh"))
+        .cloned()
+        .collect();
     let recorded = trust::record(
         &project_root,
         RecordInputs {
             written: &written,
+            written_configs: &written_configs,
+            removed: &[],
             reads_config: config.is_some(),
             config_authored: false,
             base,

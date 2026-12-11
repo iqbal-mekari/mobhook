@@ -316,3 +316,35 @@ fn preset_config_old_bundled_default_is_upgraded_customised_is_kept() {
         "# customised\n"
     );
 }
+
+#[test]
+fn info_c_doctor_finds_tools_where_the_hook_looks() {
+    let sb = Sandbox::new(BIN);
+    let root = sb.repo("repo");
+    ok(mobhook(&sb, &root, &["init"]));
+    let extra = sb.home.join(".local/bin");
+    fs::create_dir_all(&extra).unwrap();
+    let tool = extra.join("semgrep");
+    fs::write(&tool, "#!/bin/sh\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = sb
+        .cmd(BIN, &root)
+        .env(
+            "PATH",
+            format!(
+                "{}:/usr/bin:/bin",
+                Path::new(BIN).parent().unwrap().display()
+            ),
+        )
+        .env("MOBHOOK_EXTRA_TOOL_DIRS", extra.to_str().unwrap())
+        .arg("doctor")
+        .output()
+        .unwrap();
+    let text = stdout(&out);
+    assert!(
+        text.contains(&format!("semgrep: {}", tool.display())),
+        "{text}"
+    );
+    assert!(text.contains("not on PATH"), "{text}");
+}

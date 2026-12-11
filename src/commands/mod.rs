@@ -92,12 +92,10 @@ pub fn report_recorded(logger: &Logger, project_root: &Path, recorded: &Recorded
     logger.warn("Review them, then run \"mobhook trust\" (it shows the full diff).");
 }
 
-/// Repair a stale setup if mobhook.yaml can be loaded; never fatal.
+/// Repair a stale setup: fully from a trusted mobhook.yaml, otherwise only
+/// existing dispatchers and mobhook's own core.hooksPath; never fatal.
 pub fn repair_quietly(project_root: &Path, logger: &Logger) {
-    let path = project_root.join(core_trust::CONFIG_FILE);
-    if let Ok(config) = MobhookConfig::load(&path) {
-        if let Err(e) = HookManager::with_logger(project_root, logger).repair(&config) {
-            logger.warn(&format!("Could not repair the hook setup: {e:#}"));
-        }
+    if let Err(e) = HookManager::with_logger(project_root, logger).repair() {
+        logger.warn(&format!("Could not repair the hook setup: {e:#}"));
     }
 }
