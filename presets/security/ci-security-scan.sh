@@ -233,7 +233,7 @@ rm -f "$GITLEAKS_JSON" "$MOBSFSCAN_JSON" "$SIGNING_JSON" "$SUMMARY_JSON" \
 
 WORK_DIR=""
 SCAN_COMPLETED=false
-# shellcheck disable=SC2329  # invoked by the EXIT trap
+# shellcheck disable=SC2317,SC2329  # invoked by the EXIT trap
 on_exit() {
     local rc=$?
     if [ "$SCAN_COMPLETED" != true ]; then

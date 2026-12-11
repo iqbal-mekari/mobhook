@@ -71,7 +71,7 @@ REMOTE_NAME="${1:-}"
 # =============================================================================
 
 WORK_DIR=""
-# shellcheck disable=SC2329  # invoked by the EXIT trap
+# shellcheck disable=SC2317,SC2329  # invoked by the EXIT trap
 cleanup() {
     if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
         rm -rf "$WORK_DIR"

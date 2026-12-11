@@ -804,7 +804,19 @@ new_case ci_pyenv_nomatch
 rm -f "$TOOLS/python/bin/mobsfscan" "$BIN/python3.13"
 printf '#!/bin/bash\necho "pyenv $*" >> "$STUB_LOG"\ncase "$1" in versions) echo 3.9.18 ;; root) echo /nonexistent ;; esac\n' > "$BIN/pyenv"
 chmod +x "$BIN/pyenv"
-run_ci
+# The system dirs may hold a compatible python3.1x (Ubuntu 24.04 ships
+# /usr/bin/python3.12), which the script would rightly use. Give this case a
+# copy of /usr/bin and /bin without any python3* so only pyenv can answer.
+SYSBIN="$CASE_DIR/sysbin"
+mkdir -p "$SYSBIN"
+for _d in /usr/bin /bin; do
+    for _f in "$_d"/*; do
+        _n="${_f##*/}"
+        case "$_n" in python3*) continue ;; esac
+        [ -e "$SYSBIN/$_n" ] || ln -s "$_f" "$SYSBIN/$_n"
+    done
+done
+run_ci PATH="$BIN:$SYSBIN"
 assert_eq "#10 pyenv without a matching version: exits 1" "1" "$RC"
 assert_contains "#10 pyenv was consulted" "$STUB_LOG" "pyenv versions"
 assert_contains "#10 ...and the run fails with a clear FATAL (not a silent set -e abort)" "$OUT" "[FATAL]"
