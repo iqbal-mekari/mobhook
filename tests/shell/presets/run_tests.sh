@@ -285,13 +285,13 @@ commit_file() {  # commit_file <path> <content> — in $PROJ
 
 # run_local [VAR=value ...] — script.sh as pre-push with $PUSH on stdin
 run_local() {
-    ( cd "$PROJ" && env PATH="$BIN:/usr/bin:/bin" TMPDIR="$CASE_TMP" STUB_LOG="$STUB_LOG" \
+    ( cd "$PROJ" && env PATH="$BIN:/usr/bin:/bin" TMPDIR="$CASE_TMP" STUB_LOG="$STUB_LOG" MOBHOOK_EXTRA_TOOL_DIRS= \
         ${1+"$@"} "$BASH_BIN" "$SCRIPT_SH" origin "https://example.invalid/fake.git" ) > "$OUT" 2>&1 < "$PUSH"
     RC=$?
 }
 # run_local_manual — script.sh by hand (empty stdin, no args)
 run_local_manual() {
-    ( cd "$PROJ" && env PATH="$BIN:/usr/bin:/bin" TMPDIR="$CASE_TMP" STUB_LOG="$STUB_LOG" \
+    ( cd "$PROJ" && env PATH="$BIN:/usr/bin:/bin" TMPDIR="$CASE_TMP" STUB_LOG="$STUB_LOG" MOBHOOK_EXTRA_TOOL_DIRS= \
         "$BASH_BIN" "$SCRIPT_SH" ) > "$OUT" 2>&1 < /dev/null
     RC=$?
 }
@@ -448,6 +448,22 @@ make_gl_report "$CASE_DIR/gl.json" 0
 run_local STUB_GL_EXIT=1 STUB_GL_REPORT_SRC="$CASE_DIR/gl.json"
 assert_eq "gitleaks non-zero exit with an empty findings list => exit 1" "1" "$RC"
 
+section "#7b script.sh: GUI clients with a minimal PATH"
+
+new_case s7b_gui_path
+mkdir -p "$CASE_DIR/brewbin"
+mv "$BIN/gitleaks" "$CASE_DIR/brewbin/gitleaks"
+run_local MOBHOOK_EXTRA_TOOL_DIRS="relative/dir $CASE_DIR/brewbin"
+assert_eq "#7b scanner found in a standard install dir outside PATH => exit 0" "0" "$RC"
+assert_contains "#7b gitleaks reported as found" "$OUT" "gitleaks found"
+
+new_case s7b_no_shadowing
+mkdir -p "$CASE_DIR/brewbin"
+printf '#!/bin/bash\necho SHADOWED >> "%s"\nexit 0\n' "$STUB_LOG" > "$CASE_DIR/brewbin/gitleaks"
+chmod +x "$CASE_DIR/brewbin/gitleaks"
+run_local MOBHOOK_EXTRA_TOOL_DIRS="$CASE_DIR/brewbin"
+assert_not_contains "#7b extra dirs are appended: the PATH scanner wins" "$STUB_LOG" "SHADOWED"
+
 section "#7 script.sh: missing scanners fail (no install from a hook)"
 
 new_case s7_no_gitleaks
@@ -479,7 +495,7 @@ assert_contains "#7 skip is visible" "$OUT" "skipped (MOBHOOK_ALLOW_MISSING_SCAN
 new_case s7_tty_stdin_no_prompt
 rm -f "$BIN/gitleaks"
 if command -v script >/dev/null 2>&1 && script -q /dev/null true >/dev/null 2>&1; then
-    ( cd "$PROJ" && env PATH="$BIN:/usr/bin:/bin" TMPDIR="$CASE_TMP" script -q /dev/null "$BASH_BIN" "$SCRIPT_SH" ) > "$OUT" 2>&1 < /dev/null
+    ( cd "$PROJ" && env PATH="$BIN:/usr/bin:/bin" TMPDIR="$CASE_TMP" MOBHOOK_EXTRA_TOOL_DIRS= script -q /dev/null "$BASH_BIN" "$SCRIPT_SH" ) > "$OUT" 2>&1 < /dev/null
     assert_contains "#7 with a terminal, still no install prompt" "$OUT" "Install: brew install gitleaks"
     assert_not_contains "#7 no 'Install now?' prompt" "$OUT" "Install now"
 else
@@ -586,7 +602,7 @@ signal_case() {  # <INT|TERM> <expected rc>
     local sig="$1" want="$2" i pid glpid wd mode
     new_case "tmp_sig_$sig"
     ( cd "$PROJ" && exec env PATH="$BIN:/usr/bin:/bin" TMPDIR="$CASE_TMP" STUB_LOG="$STUB_LOG" \
-        STUB_GL_PIDFILE="$CASE_DIR/gl.pid" \
+        STUB_GL_PIDFILE="$CASE_DIR/gl.pid" MOBHOOK_EXTRA_TOOL_DIRS= \
         perl -e '$SIG{INT}="DEFAULT"; $SIG{TERM}="DEFAULT"; exec @ARGV' "$BASH_BIN" "$SCRIPT_SH" origin x ) \
         > "$OUT" 2>&1 < "$PUSH" &
     pid=$!

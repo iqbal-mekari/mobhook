@@ -159,6 +159,27 @@ if ! command -v jq >/dev/null 2>&1; then
     exit 1
 fi
 
+# GUI git clients (Xcode, Android Studio, Fork, ...) run hooks with a minimal
+# PATH such as /usr/bin:/bin. Look for the scanners in the standard install
+# locations too (Homebrew, pipx). The directories are APPENDED, so nothing
+# already on PATH can be shadowed, and only absolute, existing directories
+# are added. MOBHOOK_EXTRA_TOOL_DIRS (space-separated) replaces the default
+# list; set it empty to add nothing.
+if [ "${MOBHOOK_EXTRA_TOOL_DIRS+set}" = set ]; then
+    read -r -a _tool_dirs <<<"$MOBHOOK_EXTRA_TOOL_DIRS"
+else
+    _tool_dirs=(/opt/homebrew/bin /usr/local/bin "${HOME:-/nonexistent}/.local/bin")
+fi
+for _dir in ${_tool_dirs[@]+"${_tool_dirs[@]}"}; do
+    case "$_dir" in /*) ;; *) continue ;; esac
+    case ":$PATH:" in
+        *":$_dir:"*) ;;
+        *) [ -d "$_dir" ] && PATH="$PATH:$_dir" ;;
+    esac
+done
+unset _dir _tool_dirs
+export PATH
+
 GITLEAKS_AVAILABLE=true
 MOBSFSCAN_AVAILABLE=true
 MISSING_TOOLS=0
